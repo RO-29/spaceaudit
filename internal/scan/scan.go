@@ -47,6 +47,7 @@ func Run(o Options) model.Report {
 	}
 	o.Progress(steps[0])
 	e := newEnv(o)
+	e.fullDisk = fda
 	if fda {
 		e.fact("full disk access", "yes", "The scan reads every folder without privacy prompts.")
 	} else if o.AskAccess {

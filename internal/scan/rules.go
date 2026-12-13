@@ -82,7 +82,11 @@ func (e *Env) annotate(f *model.Finding, u fsx.Usage) {
 	}
 	if u.Denied > 0 {
 		f.Partial = true
-		f.Notes = append(f.Notes, strconv.Itoa(u.Denied)+" folders were not readable, so the real size can be larger. Give Full Disk Access to the terminal or the app and scan again.")
+		if e.fullDisk {
+			f.Notes = append(f.Notes, strconv.Itoa(u.Denied)+" folders are root-protected or system-protected and not readable without sudo, so the real size can be larger.")
+		} else {
+			f.Notes = append(f.Notes, strconv.Itoa(u.Denied)+" folders were not readable, so the real size can be larger. Give Full Disk Access to the terminal or the app and scan again.")
+		}
 	}
 	if u.Shared > 0 {
 		f.Notes = append(f.Notes, fsx.Human(u.Shared)+" is in hard-linked files. A delete frees that part only when no other link remains.")

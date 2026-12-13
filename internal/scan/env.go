@@ -43,7 +43,8 @@ type sizeEntry struct {
 type Env struct {
 	Opt     Options
 	Home    string
-	Now     time.Time
+	Now      time.Time
+	fullDisk bool
 	open    []openFile // sorted by path
 	procs   map[int]string
 	gitMu   sync.Mutex

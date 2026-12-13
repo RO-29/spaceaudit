@@ -125,8 +125,18 @@ func BlindSpots(r model.Report) []string {
 			partial++
 		}
 	}
+	hasFDA := false
+	for _, f := range r.Facts {
+		if f.Key == "full disk access" && f.Value == "yes" {
+			hasFDA = true
+		}
+	}
 	if partial > 0 {
-		g = append(g, fmt.Sprintf("%d findings include folders that macOS did not let the scan read. Give Full Disk Access and scan again.", partial))
+		if hasFDA {
+			g = append(g, fmt.Sprintf("%d findings include root-protected or system-protected folders that are not readable without sudo.", partial))
+		} else {
+			g = append(g, fmt.Sprintf("%d findings include folders that macOS did not let the scan read. Give Full Disk Access and scan again.", partial))
+		}
 	}
 	if r.Unexplained > 0 {
 		g = append(g, fsx.Human(r.Unexplained)+" of used space is outside what the scan can read (root-only folders, other users, snapshots, purgeable space).")

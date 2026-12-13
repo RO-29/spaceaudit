@@ -533,10 +533,12 @@ final class Scanner: ObservableObject {
 
     @Published var running = false
     @Published var backgroundScan = false
+    @Published var autoBackgroundScan = false
     @Published var liveRechecking = false
     @Published var showScanSheet = false
     @Published var liveEnabled = true
     @Published var liveStatusText = "Live"
+    @Published var hasFullDiskAccess = Scanner.checkFullDiskAccess()
 
     @Published var progress = ""
     @Published var error: String?
@@ -618,9 +620,17 @@ final class Scanner: ObservableObject {
         observers.append(nc.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.isHidden = true; self?.updateLiveStatus() }
         })
+        observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshFullDiskAccess()
+                self?.pollVolume()
+                self?.reloadIfNewerOnDisk()
+            }
+        })
         observers.append(nc.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.isHidden = false
+                self?.refreshFullDiskAccess()
                 self?.pollVolume()
                 self?.reloadIfNewerOnDisk()
                 self?.updateLiveStatus()
@@ -632,6 +642,7 @@ final class Scanner: ObservableObject {
         observers.append(wnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 self?.isSleeping = false
+                self?.refreshFullDiskAccess()
                 self?.pollVolume()
                 self?.reloadIfNewerOnDisk()
                 self?.updateLiveStatus()
@@ -667,6 +678,25 @@ final class Scanner: ObservableObject {
         if lastSavedMtime == nil || mtime > lastSavedMtime! {
             _ = loadCachedState()
         }
+    }
+
+    nonisolated static func checkFullDiskAccess() -> Bool {
+        let paths = [
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/com.apple.TCC/TCC.db"
+        ]
+        for p in paths {
+            let fd = Darwin.open(p, O_RDONLY)
+            if fd >= 0 {
+                Darwin.close(fd)
+                return true
+            }
+        }
+        return false
+    }
+
+    func refreshFullDiskAccess() {
+        hasFullDiskAccess = Self.checkFullDiskAccess()
     }
 
     private static func fileMtime(_ url: URL) -> Date? {
@@ -737,6 +767,14 @@ final class Scanner: ObservableObject {
             homeWatcher = nil
             debounceWork?.cancel()
             pendingIDs.removeAll()
+            if liveRechecking {
+                recheckProcess?.terminate()
+                recheckProcess = nil
+                liveRechecking = false
+            }
+            if running && autoBackgroundScan {
+                cancel()
+            }
         }
         updateLiveStatus()
     }
@@ -749,7 +787,7 @@ final class Scanner: ObservableObject {
         } else if ProcessInfo.processInfo.isLowPowerModeEnabled {
             liveStatusText = "Live (Low Power)"
         } else if running || liveRechecking {
-            liveStatusText = "Updating..."
+            liveStatusText = "Live · Updating"
         } else if isHidden {
             liveStatusText = "Live (idle)"
         } else {
@@ -819,7 +857,7 @@ final class Scanner: ObservableObject {
         let age = report.map { Date().timeIntervalSince($0.generatedAt) } ?? 99999
         if age >= 840 {
             let skipHistory = (diskHistory.last.map { Date().timeIntervalSince($0.at) } ?? 99999) < 1800
-            scan(quick: false, lowPriority: true, background: true, noHistory: skipHistory)
+            scan(quick: false, lowPriority: true, background: true, noHistory: skipHistory, auto: true)
         }
     }
 
@@ -830,6 +868,7 @@ final class Scanner: ObservableObject {
         process = nil
         running = false
         backgroundScan = false
+        autoBackgroundScan = false
         showScanSheet = false
         updateLiveStatus()
     }
@@ -862,12 +901,20 @@ final class Scanner: ObservableObject {
         return best
     }
 
-    func scan(quick: Bool, lowPriority: Bool = false, background: Bool = false, noHistory: Bool = false) {
-        if running { return }
+    func scan(quick: Bool, lowPriority: Bool = false, background: Bool = false, noHistory: Bool = false, auto: Bool = false) {
+        if running {
+            if autoBackgroundScan && !auto {
+                cancel()
+            } else {
+                return
+            }
+        }
+        refreshFullDiskAccess()
         let runID = UUID()
         activeRunID = runID
         running = true
         backgroundScan = background || report != nil
+        autoBackgroundScan = auto
         error = nil
         progress = quick ? "Starting quick scan" : "Starting full scan"
         started = Date()
@@ -939,6 +986,7 @@ final class Scanner: ObservableObject {
                     self.error = "Cannot start \(exe.path): \(error.localizedDescription)"
                     self.running = false
                     self.backgroundScan = false
+                    self.autoBackgroundScan = false
                     self.process = nil
                     self.updateLiveStatus()
                 }
@@ -973,8 +1021,10 @@ final class Scanner: ObservableObject {
                 }
                 self.running = false
                 self.backgroundScan = false
+                self.autoBackgroundScan = false
                 self.showScanSheet = false
                 self.process = nil
+                self.refreshFullDiskAccess()
                 self.updateLiveStatus()
                 if !self.pendingIDs.isEmpty { self.flushPendingRechecks() }
             }
@@ -1091,11 +1141,18 @@ final class Scanner: ObservableObject {
 
     // Measures again all items of the last full scan and opens the Recheck comparison sheet.
     func runRecheck() {
-        if running { return }
+        if running {
+            if autoBackgroundScan {
+                cancel()
+            } else {
+                return
+            }
+        }
         let runID = UUID()
         activeRunID = runID
         running = true
         backgroundScan = report != nil
+        autoBackgroundScan = false
         error = nil
         progress = "Rechecking the items of the last full scan"
         started = Date()
@@ -1166,6 +1223,7 @@ final class Scanner: ObservableObject {
                 guard self.activeRunID == runID else { return }
                 self.running = false
                 self.backgroundScan = false
+                self.autoBackgroundScan = false
                 self.showScanSheet = false
                 self.process = nil
                 self.mode = "scan"
@@ -1323,22 +1381,29 @@ struct ContentView: View {
 
                 Divider()
 
+                if scanner.running {
+                    Button { scanner.cancel() } label: {
+                        Label("Stop", systemImage: "stop.circle").labelStyle(.titleAndIcon)
+                    }
+                    .help("Stop the running scan")
+                }
+
                 Button { scanner.scan(quick: false, lowPriority: false, background: scanner.report != nil) } label: {
                     Label("Full scan", systemImage: "arrow.clockwise").labelStyle(.titleAndIcon)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .help("Scan everything, including project folders, worktrees and duplicates (Cmd+Shift+R)").disabled(scanner.running)
+                .help("Scan everything, including project folders, worktrees and duplicates (Cmd+Shift+R)").disabled(scanner.running && !scanner.autoBackgroundScan)
 
                 Button { scanner.scan(quick: true, lowPriority: false, background: scanner.report != nil) } label: {
                     Label("Quick scan", systemImage: "hare").labelStyle(.titleAndIcon)
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .help("Scan known caches and apps only (under a minute, Cmd+R)").disabled(scanner.running)
+                .help("Scan known caches and apps only (under a minute, Cmd+R)").disabled(scanner.running && !scanner.autoBackgroundScan)
 
                 Button { scanner.runRecheck() } label: {
                     Label("Recheck", systemImage: "checkmark.arrow.trianglehead.counterclockwise").labelStyle(.titleAndIcon)
                 }
-                .help("Measure again all items of the last full scan to see what your cleanup freed").disabled(scanner.running)
+                .help("Measure again all items of the last full scan to see what your cleanup freed").disabled(scanner.running && !scanner.autoBackgroundScan)
 
                 Button { scanner.openHTML() } label: {
                     Label("HTML report", systemImage: "safari").labelStyle(.titleAndIcon)
@@ -1393,9 +1458,9 @@ struct ContentView: View {
                 scanner.scan(quick: !args.contains("--autoscan-full"), lowPriority: false, background: false)
             } else if let rep = scanner.report {
                 let age = Date().timeIntervalSince(rep.generatedAt)
-                if age > 1800 {
+                if age > 1800 || (scanner.hasFullDiskAccess && scanner.index.noFullDisk) {
                     let skipHistory = (scanner.diskHistory.last.map { Date().timeIntervalSince($0.at) } ?? 99999) < 1800
-                    scanner.scan(quick: false, lowPriority: true, background: true, noHistory: skipHistory)
+                    scanner.scan(quick: false, lowPriority: true, background: true, noHistory: skipHistory, auto: true)
                 }
             }
         }
@@ -1466,7 +1531,10 @@ struct ContentView: View {
                     diskHistory: scanner.diskHistory,
                     liveChanges: Array(scanner.liveChanges.values).sorted { $0.updatedAt > $1.updatedAt },
                     cliURL: scanner.cli,
+                    hasFullDiskAccess: scanner.hasFullDiskAccess,
+                    scanRunning: scanner.running,
                     dismissedFDA: $dismissedFDA,
+                    onRescan: { scanner.scan(quick: false, lowPriority: false, background: true) },
                     pick: { cat, lvl in level = lvl; category = cat; selection = [] },
                     open: { f in level = "all"; category = nil; selection = [f.id] }
                 )
@@ -1485,9 +1553,26 @@ struct ContentView: View {
     var findingsTableView: some View {
         VStack(spacing: 0) {
             header
-            if scanner.index.noFullDisk && !dismissedFDA {
+            if !scanner.hasFullDiskAccess && !dismissedFDA {
                 fdaBanner
-            } else if scanner.index.partialCount > 0 {
+            } else if scanner.hasFullDiskAccess && scanner.index.noFullDisk && !dismissedFDA {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
+                    Text(scanner.running
+                         ? "Full Disk Access is active. Scanning now to include Desktop, Documents, Downloads and app containers."
+                         : "Full Disk Access is active. Run a scan to include Desktop, Documents, Downloads and app containers.")
+                        .font(.callout)
+                    Spacer()
+                    if !scanner.running {
+                        Button("Full scan") {
+                            scanner.scan(quick: false, lowPriority: false, background: true)
+                        }.controlSize(.small)
+                    }
+                    Button { dismissedFDA = true } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }.padding(10).background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12).padding(.bottom, 8)
+            } else if !scanner.hasFullDiskAccess && scanner.index.partialCount > 0 && !dismissedFDA {
                 HStack {
                     Image(systemName: "lock.shield").foregroundStyle(.orange)
                     Text("macOS hid some folders from \(scanner.index.partialCount) findings, so their sizes are too small. Give SpaceAudit Full Disk Access, then scan again.").font(.callout)
@@ -2309,7 +2394,10 @@ struct OverviewView: View {
     let diskHistory: [HistoryPoint]
     let liveChanges: [LiveChange]
     let cliURL: URL
+    let hasFullDiskAccess: Bool
+    let scanRunning: Bool
     @Binding var dismissedFDA: Bool
+    let onRescan: () -> Void
     let pick: (String?, String) -> Void
     let open: (Finding) -> Void
 
@@ -2317,7 +2405,7 @@ struct OverviewView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 hero
-                if index.noFullDisk && !dismissedFDA {
+                if !hasFullDiskAccess && !dismissedFDA {
                     HStack(alignment: .center, spacing: 10) {
                         Image(systemName: "hand.raised.fill").foregroundStyle(.blue)
                         Text("Full Disk Access is off: Desktop, Documents, Downloads and app containers are skipped.")
@@ -2331,6 +2419,22 @@ struct OverviewView: View {
                     }
                     .padding(12)
                     .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                } else if hasFullDiskAccess && index.noFullDisk && !dismissedFDA {
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
+                        Text(scanRunning
+                             ? "Full Disk Access is active. Scanning now to include Desktop, Documents, Downloads and app containers."
+                             : "Full Disk Access is active. Run a scan to include Desktop, Documents, Downloads and app containers.")
+                            .font(.callout)
+                        Spacer()
+                        if !scanRunning {
+                            Button("Full scan") { onRescan() }.controlSize(.small)
+                        }
+                        Button { dismissedFDA = true } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary)
+                    }
+                    .padding(12)
+                    .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                 }
                 if !liveChanges.isEmpty {
                     card("Changed during this session", "Updated live as files changed on disk.") {
