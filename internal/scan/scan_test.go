@@ -400,3 +400,28 @@ func TestEmptyInventoryIsAList(t *testing.T) {
 		t.Fatal("the report has a null list")
 	}
 }
+
+func TestRepoConcurrentNoRace(t *testing.T) {
+	e, home := testEnv(t)
+	proj := filepath.Join(home, "race-repo")
+	write(t, filepath.Join(proj, "a.txt"), 10)
+	os.WriteFile(filepath.Join(proj, ".gitignore"), []byte("dist/\n"), 0o644)
+	git(t, proj, "init", "-q")
+	git(t, proj, "add", ".")
+	git(t, proj, "commit", "-qm", "init")
+	write(t, filepath.Join(proj, "dist/out.js"), 10)
+
+	const workers = 16
+	done := make(chan *repoInfo, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			done <- e.repo(proj)
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		r := <-done
+		if r == nil || r.err != nil || r.lastCommit.IsZero() || r.dirty != 0 {
+			t.Fatalf("worker %d saw incomplete repoInfo: %+v", i, r)
+		}
+	}
+}

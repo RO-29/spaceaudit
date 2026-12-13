@@ -18,17 +18,25 @@ import (
 
 // Options control one scan.
 type Options struct {
-	Home       string
-	MinBytes   int64         // findings smaller than this are dropped
-	LargeBytes int64         // single files or bundles at or above this are listed
-	ActiveFor  time.Duration // a project edited within this window counts as active
-	StaleAfter time.Duration // a project untouched for this long counts as stale
-	Quick      bool          // skip the full home walk
-	NoDocker   bool
-	Jobs       int
-	Progress   func(string)
-	Events     func(model.Event)
-	AskAccess  bool // let macOS show privacy prompts instead of skipping protected folders
+	Home        string
+	MinBytes    int64         // findings smaller than this are dropped
+	LargeBytes  int64         // single files or bundles at or above this are listed
+	ActiveFor   time.Duration // a project edited within this window counts as active
+	StaleAfter  time.Duration // a project untouched for this long counts as stale
+	Quick       bool          // skip the full home walk
+	NoDocker    bool
+	Jobs        int
+	LowPriority bool // throttle CPU and worker count for background/live scans
+	Progress    func(string)
+	Events      func(model.Event)
+	AskAccess   bool // let macOS show privacy prompts instead of skipping protected folders
+}
+
+type sizeEntry struct {
+	done     chan struct{}
+	u        fsx.Usage
+	children map[string]fsx.Usage
+	hasChild bool
 }
 
 // Env is the shared, read-only state for every rule.
@@ -40,9 +48,12 @@ type Env struct {
 	procs   map[int]string
 	gitMu   sync.Mutex
 	git     map[string]*repoInfo
+	actMu   sync.Mutex
+	act     map[string]time.Time
 	Facts   []model.Fact
 	Warn    []string
-	sizes   sync.Map // path -> fsx.Usage measured during the home walk
+	sizesMu sync.Mutex
+	sizeMap map[string]*sizeEntry
 	onWalk  func(files, bytes int64, where string)
 	skipMu  sync.Mutex
 	skipped map[string]string // protected folders that were not opened, with the reason
@@ -55,6 +66,7 @@ type openFile struct {
 }
 
 type repoInfo struct {
+	done       chan struct{}
 	top        string
 	lastCommit time.Time
 	dirty      int
@@ -62,12 +74,15 @@ type repoInfo struct {
 }
 
 func newEnv(o Options) *Env {
-	e := &Env{Opt: o, Home: o.Home, Now: time.Now(), procs: map[int]string{}, git: map[string]*repoInfo{}}
+	e := &Env{
+		Opt: o, Home: o.Home, Now: time.Now(),
+		procs: map[int]string{}, git: map[string]*repoInfo{},
+		act: map[string]time.Time{}, sizeMap: map[string]*sizeEntry{},
+	}
 	e.loadOpenFiles()
 	return e
 }
 
-// skip records a folder that the scan did not open.
 func (e *Env) skip(p, why string) {
 	e.skipMu.Lock()
 	if e.skipped == nil {
@@ -89,38 +104,177 @@ func (e *Env) fact(k, v, note string) {
 	e.warnMu.Unlock()
 }
 
-// loadOpenFiles takes one lsof snapshot of every file and folder this user's processes hold open.
+func skipOpenPath(p string) bool {
+	return strings.HasPrefix(p, "/dev/") ||
+		strings.HasPrefix(p, "/usr/lib/") ||
+		strings.HasPrefix(p, "/System/Library/Frameworks/") ||
+		strings.HasPrefix(p, "/System/Library/PrivateFrameworks/") ||
+		strings.HasPrefix(p, "/System/Library/Dyld/") ||
+		strings.HasPrefix(p, "/System/Library/CoreServices/")
+}
+
+// loadOpenFiles streams one lsof snapshot of open files for this user while discarding system library noise.
 func (e *Env) loadOpenFiles() {
-	out, err := probe.Run(90*time.Second, "lsof", "-nP", "-u", strconv.Itoa(os.Getuid()), "-Fpcn")
-	if err != nil && out == "" {
-		e.warn("lsof failed, so the scan cannot see which folders running programs use: " + err.Error())
-		return
-	}
 	pid := 0
-	for _, line := range strings.Split(out, "\n") {
+	var seenForPID map[string]struct{}
+	lines := 0
+	err := probe.Stream(90*time.Second, func(line string) {
 		if line == "" {
-			continue
+			return
 		}
+		lines++
 		switch line[0] {
 		case 'p':
 			pid, _ = strconv.Atoi(line[1:])
+			seenForPID = map[string]struct{}{}
 		case 'c':
 			e.procs[pid] = line[1:]
 		case 'n':
-			if strings.HasPrefix(line[1:], "/") {
-				e.open = append(e.open, openFile{path: line[1:], pid: pid})
+			p := line[1:]
+			if !strings.HasPrefix(p, "/") || skipOpenPath(p) {
+				return
 			}
+			if _, dup := seenForPID[p]; dup {
+				return
+			}
+			seenForPID[p] = struct{}{}
+			e.open = append(e.open, openFile{path: p, pid: pid})
 		}
+	}, "lsof", "-nP", "-u", strconv.Itoa(os.Getuid()), "-Fpcn")
+	if err != nil && lines == 0 {
+		e.warn("lsof failed, so the scan cannot see which folders running programs use: " + err.Error())
+		return
 	}
 	sort.Slice(e.open, func(i, j int) bool { return e.open[i].path < e.open[j].path })
 }
 
-// measure reuses a size from the home walk when there is one.
-func (e *Env) measure(p string) fsx.Usage {
-	if u, ok := e.sizes.Load(p); ok {
-		return u.(fsx.Usage)
+func (e *Env) ensureSizeMap() {
+	if e.sizeMap == nil {
+		e.sizeMap = map[string]*sizeEntry{}
 	}
-	return fsx.MeasureWithin(p, time.Minute)
+}
+
+// storeSize records a measurement made during walkHome so later steps reuse it.
+func (e *Env) storeSize(p string, u fsx.Usage) {
+	p = filepath.Clean(p)
+	e.sizesMu.Lock()
+	e.ensureSizeMap()
+	if _, exists := e.sizeMap[p]; !exists {
+		ch := make(chan struct{})
+		close(ch)
+		e.sizeMap[p] = &sizeEntry{done: ch, u: u}
+	}
+	e.sizesMu.Unlock()
+}
+
+// cachedSize returns a completed measurement without starting a walk.
+func (e *Env) cachedSize(p string) (fsx.Usage, bool) {
+	p = filepath.Clean(p)
+	e.sizesMu.Lock()
+	ent := e.sizeMap[p]
+	e.sizesMu.Unlock()
+	if ent == nil {
+		return fsx.Usage{}, false
+	}
+	select {
+	case <-ent.done:
+		return ent.u, true
+	default:
+		return fsx.Usage{}, false
+	}
+}
+
+// measure caches and deduplicates concurrent folder measurements within one scan.
+func (e *Env) measure(p string) fsx.Usage {
+	p = filepath.Clean(p)
+	e.sizesMu.Lock()
+	e.ensureSizeMap()
+	if ent, ok := e.sizeMap[p]; ok {
+		e.sizesMu.Unlock()
+		<-ent.done
+		return ent.u
+	}
+	ent := &sizeEntry{done: make(chan struct{})}
+	e.sizeMap[p] = ent
+	e.sizesMu.Unlock()
+
+	ent.u = fsx.MeasureWithin(p, measureLimit)
+	close(ent.done)
+	return ent.u
+}
+
+// measureWithChildren walks p once and caches both p and every direct child.
+func (e *Env) measureWithChildren(p string) (fsx.Usage, map[string]fsx.Usage) {
+	p = filepath.Clean(p)
+	e.sizesMu.Lock()
+	e.ensureSizeMap()
+	if ent, ok := e.sizeMap[p]; ok && ent.hasChild {
+		e.sizesMu.Unlock()
+		<-ent.done
+		return ent.u, ent.children
+	}
+	ent := &sizeEntry{done: make(chan struct{}), hasChild: true}
+	e.sizeMap[p] = ent
+	e.sizesMu.Unlock()
+
+	u, children := fsx.MeasureWithChildren(p, measureLimit)
+	ent.u = u
+	ent.children = children
+	close(ent.done)
+	if len(children) > 0 {
+		e.sizesMu.Lock()
+		for name, cu := range children {
+			cp := filepath.Join(p, name)
+			if _, exists := e.sizeMap[cp]; !exists {
+				ch := make(chan struct{})
+				close(ch)
+				e.sizeMap[cp] = &sizeEntry{done: ch, u: cu}
+			}
+		}
+		e.sizesMu.Unlock()
+	}
+	return u, children
+}
+
+// measureAll sums cached stall-safe measurements across paths.
+func (e *Env) measureAll(paths []string) fsx.Usage {
+	var t fsx.Usage
+	for _, p := range paths {
+		u := e.measure(p)
+		t.TimedOut = t.TimedOut || u.TimedOut
+		t.Skipped = t.Skipped || u.Skipped
+		t.Exists = t.Exists || u.Exists
+		t.Bytes += u.Bytes
+		t.Files += u.Files
+		t.Denied += u.Denied
+		t.Dataless += u.Dataless
+		t.Shared += u.Shared
+		t.Symlinks += u.Symlinks
+		t.Cloned += u.Cloned
+		t.Freeable += u.Freeable
+		if u.Newest.After(t.Newest) {
+			t.Newest = u.Newest
+		}
+	}
+	return t
+}
+
+// projectActivity caches newest non-artifact file modification time per project folder.
+func (e *Env) projectActivity(proj string) time.Time {
+	e.actMu.Lock()
+	if e.act == nil {
+		e.act = map[string]time.Time{}
+	}
+	if t, ok := e.act[proj]; ok {
+		e.actMu.Unlock()
+		return t
+	}
+	e.actMu.Unlock()
+	t := projectActivity(proj)
+	e.actMu.Lock()
+	e.act[proj] = t
+	e.actMu.Unlock()
+	return t
 }
 
 // UsersOf returns the programs that hold a file open at or below path.
@@ -178,15 +332,21 @@ func GitTop(dir, home string) string {
 	return ""
 }
 
+// repo caches git status and last commit per repository, blocking concurrent callers until populated.
 func (e *Env) repo(top string) *repoInfo {
 	e.gitMu.Lock()
+	if e.git == nil {
+		e.git = map[string]*repoInfo{}
+	}
 	if r, ok := e.git[top]; ok {
 		e.gitMu.Unlock()
+		<-r.done
 		return r
 	}
-	r := &repoInfo{top: top}
+	r := &repoInfo{done: make(chan struct{}), top: top}
 	e.git[top] = r
 	e.gitMu.Unlock()
+
 	if out, err := probe.Run(15*time.Second, "git", "-C", top, "log", "-1", "--format=%ct"); err == nil {
 		if ts, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil {
 			r.lastCommit = time.Unix(ts, 0)
@@ -195,9 +355,10 @@ func (e *Env) repo(top string) *repoInfo {
 	out, err := probe.Run(60*time.Second, "git", "-C", top, "status", "--porcelain", "--untracked-files=normal")
 	if err != nil {
 		r.err = err
-		return r
+	} else {
+		r.dirty = strings.Count(out, "\n")
 	}
-	r.dirty = strings.Count(out, "\n")
+	close(r.done)
 	return r
 }
 

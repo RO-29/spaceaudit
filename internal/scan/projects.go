@@ -77,7 +77,6 @@ var artifactByName = func() map[string]Artifact {
 	return m
 }()
 
-// bundleExt are folders macOS shows as one file. The walk measures them as one item.
 var bundleExt = []string{".photoslibrary", ".musiclibrary", ".tvlibrary", ".app", ".vmwarevm", ".pvm", ".utm", ".sparsebundle", ".fcpbundle", ".logicx", ".band", ".xcarchive", ".imovielibrary"}
 
 type candidate struct{ path, kind string }
@@ -102,8 +101,10 @@ type walkResult struct {
 	total     int64
 }
 
-// walkHome makes one pass over the home folder. It prunes artifacts and bundles, so their content is not walked twice.
-func (e *Env) walkHome() walkResult {
+func (e *Env) walkHome() walkResult { return e.walkHomeClaimed(nil) }
+
+// walkHomeClaimed makes one pass over home with a bounded worker pool, reusing cached cache-folder sizes.
+func (e *Env) walkHomeClaimed(claimed []string) walkResult {
 	res := walkResult{top: map[string]int64{}, denied: map[string]int{}}
 	ents, err := os.ReadDir(e.Home)
 	if err != nil {
@@ -111,8 +112,6 @@ func (e *Env) walkHome() walkResult {
 		return res
 	}
 	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, e.Opt.Jobs)
 	rootDev := devOf(e.Home)
 	var nFiles, nBytes atomic.Int64
 	var where atomic.Value
@@ -134,6 +133,11 @@ func (e *Env) walkHome() walkResult {
 			}
 		}
 	}()
+	type workItem struct {
+		top    string
+		hidden bool
+	}
+	var dirs []workItem
 	for _, en := range ents {
 		p := filepath.Join(e.Home, en.Name())
 		if why := fsx.Blocked(p); why != "" {
@@ -143,125 +147,151 @@ func (e *Env) walkHome() walkResult {
 		if !en.IsDir() {
 			if info, err := en.Info(); err == nil {
 				if sys, ok := info.Sys().(*syscall.Stat_t); ok {
-					mu.Lock()
 					res.top[p] += sys.Blocks * 512
 					res.total += sys.Blocks * 512
 					if sys.Blocks*512 >= e.Opt.LargeBytes {
 						res.larges = append(res.larges, large{p, sys.Blocks * 512, info.ModTime(), info.Size()})
 					}
-					mu.Unlock()
 				}
 			}
 			continue
 		}
+		dirs = append(dirs, workItem{top: p, hidden: strings.HasPrefix(en.Name(), ".")})
+	}
+	workCh := make(chan workItem, len(dirs))
+	for _, d := range dirs {
+		workCh <- d
+	}
+	close(workCh)
+	workers := min(max(1, e.Opt.Jobs), max(1, len(dirs)))
+	homePrefix := strings.TrimSuffix(e.Home, "/") + "/"
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func(top string, hidden bool) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			local := walkResult{top: map[string]int64{}, denied: map[string]int{}}
-			inLibrary := top == filepath.Join(e.Home, "Library")
-			seen := map[uint64]bool{}
-			_ = filepath.WalkDir(top, func(p string, d fs.DirEntry, err error) error {
-				if err != nil {
-					if d != nil && d.IsDir() {
-						local.denied[top]++
-						return fs.SkipDir
-					}
-					return nil
-				}
-				name := d.Name()
-				if d.IsDir() && p != top {
-					if devOf(p) != rootDev {
-						return fs.SkipDir
-					}
-					if why := fsx.Blocked(p); why != "" {
-						e.skip(p, why)
-						return fs.SkipDir
-					}
-					if name == ".git" {
-						return e.addTree(&local, p)
-					}
-					if !inLibrary && !hidden {
-						if _, ok := artifactByName[name]; ok {
-							local.cands = append(local.cands, candidate{p, name})
-							return e.addTree(&local, p)
+			for item := range workCh {
+				top, hidden := item.top, item.hidden
+				local := walkResult{top: map[string]int64{}, denied: map[string]int{}}
+				inLibrary := top == filepath.Join(e.Home, "Library")
+				var seen map[uint64]bool
+				_ = filepath.WalkDir(top, func(p string, d fs.DirEntry, err error) error {
+					if err != nil {
+						if d != nil && d.IsDir() {
+							local.denied[top]++
+							return fs.SkipDir
 						}
-					}
-					for _, ext := range bundleExt {
-						if strings.HasSuffix(name, ext) {
-							local.bundles = append(local.bundles, p)
-							return e.addTree(&local, p)
-						}
-					}
-					return nil
-				}
-				if d.IsDir() {
-					return nil
-				}
-				if name == ".git" && d.Type().IsRegular() {
-					local.worktrees = append(local.worktrees, filepath.Dir(p))
-				}
-				info, err := d.Info()
-				if err != nil {
-					return nil
-				}
-				sys, ok := info.Sys().(*syscall.Stat_t)
-				if !ok {
-					return nil
-				}
-				if sys.Nlink > 1 {
-					if seen[sys.Ino] {
 						return nil
 					}
-					seen[sys.Ino] = true
+					name := d.Name()
+					if d.IsDir() && p != top {
+						if why := fsx.Blocked(p); why != "" {
+							e.skip(p, why)
+							return fs.SkipDir
+						}
+						info, ierr := d.Info()
+						if ierr != nil {
+							return fs.SkipDir
+						}
+						if sys, ok := info.Sys().(*syscall.Stat_t); ok && sys.Dev != rootDev {
+							return fs.SkipDir
+						}
+						// Reuse cached measurements for already-scanned Library/hidden folders at depth >= 2.
+						if (inLibrary || hidden) && strings.Contains(strings.TrimPrefix(p, homePrefix), "/") {
+							if u, ok := e.cachedSize(p); ok && !u.TimedOut && (u.Bytes < e.Opt.LargeBytes || isClaimed(p, claimed)) {
+								local.total += u.Bytes
+								local.top[second(e.Home, p)] += u.Bytes
+								nFiles.Add(u.Files)
+								nBytes.Add(u.Bytes)
+								return fs.SkipDir
+							}
+						}
+						if name == ".git" {
+							return e.addTree(&local, p, &nFiles, &nBytes)
+						}
+						if !inLibrary && !hidden {
+							if _, ok := artifactByName[name]; ok {
+								local.cands = append(local.cands, candidate{p, name})
+								return e.addTree(&local, p, &nFiles, &nBytes)
+							}
+						}
+						for _, ext := range bundleExt {
+							if strings.HasSuffix(name, ext) {
+								local.bundles = append(local.bundles, p)
+								return e.addTree(&local, p, &nFiles, &nBytes)
+							}
+						}
+						return nil
+					}
+					if d.IsDir() {
+						return nil
+					}
+					if name == ".git" && d.Type().IsRegular() {
+						local.worktrees = append(local.worktrees, filepath.Dir(p))
+					}
+					info, err := d.Info()
+					if err != nil {
+						return nil
+					}
+					sys, ok := info.Sys().(*syscall.Stat_t)
+					if !ok {
+						return nil
+					}
+					if sys.Nlink > 1 {
+						if seen == nil {
+							seen = map[uint64]bool{}
+						}
+						if seen[sys.Ino] {
+							return nil
+						}
+						seen[sys.Ino] = true
+					}
+					b := sys.Blocks * 512
+					if nFiles.Add(1)%2000 == 0 {
+						where.Store(filepath.Dir(p))
+					}
+					nBytes.Add(b)
+					local.total += b
+					local.top[second(e.Home, p)] += b
+					if b >= e.Opt.LargeBytes {
+						local.larges = append(local.larges, large{p, b, info.ModTime(), info.Size()})
+					}
+					if info.Size() >= dupMin && d.Type().IsRegular() && sys.Flags&0x40000000 == 0 {
+						local.dups = append(local.dups, large{p, b, info.ModTime(), info.Size()})
+					}
+					return nil
+				})
+				mu.Lock()
+				res.cands = append(res.cands, local.cands...)
+				res.worktrees = append(res.worktrees, local.worktrees...)
+				res.larges = append(res.larges, local.larges...)
+				res.dups = append(res.dups, local.dups...)
+				res.bundles = append(res.bundles, local.bundles...)
+				res.total += local.total
+				for k, v := range local.top {
+					res.top[k] += v
 				}
-				b := sys.Blocks * 512
-				if nFiles.Add(1)%2000 == 0 {
-					where.Store(filepath.Dir(p))
+				for k, v := range local.denied {
+					res.denied[k] += v
 				}
-				nBytes.Add(b)
-				local.total += b
-				local.top[second(e.Home, p)] += b
-				if b >= e.Opt.LargeBytes {
-					local.larges = append(local.larges, large{p, b, info.ModTime(), info.Size()})
-				}
-				// iCloud placeholders are skipped: reading one to hash it would download it.
-				if info.Size() >= dupMin && d.Type().IsRegular() && sys.Flags&0x40000000 == 0 {
-					local.dups = append(local.dups, large{p, b, info.ModTime(), info.Size()})
-				}
-				return nil
-			})
-			mu.Lock()
-			res.cands = append(res.cands, local.cands...)
-			res.worktrees = append(res.worktrees, local.worktrees...)
-			res.larges = append(res.larges, local.larges...)
-			res.dups = append(res.dups, local.dups...)
-			res.bundles = append(res.bundles, local.bundles...)
-			res.total += local.total
-			for k, v := range local.top {
-				res.top[k] += v
+				mu.Unlock()
 			}
-			for k, v := range local.denied {
-				res.denied[k] += v
-			}
-			mu.Unlock()
-		}(p, strings.HasPrefix(en.Name(), "."))
+		}()
 	}
 	wg.Wait()
 	return res
 }
 
-// addTree measures a pruned folder into the totals and stops the walk from entering it.
-func (e *Env) addTree(r *walkResult, p string) error {
-	u := fsx.MeasureWithin(p, time.Minute)
-	e.sizes.Store(p, u)
+// addTree measures a pruned folder into the totals and stores it for later steps.
+func (e *Env) addTree(r *walkResult, p string, nFiles, nBytes *atomic.Int64) error {
+	u := e.measure(p)
 	r.total += u.Bytes
 	r.top[second(e.Home, p)] += u.Bytes
+	nFiles.Add(u.Files)
+	nBytes.Add(u.Bytes)
 	return fs.SkipDir
 }
 
-// second returns the first two levels of p below home, for the breakdown view.
 func second(home, p string) string {
 	rel := strings.TrimPrefix(p, home+"/")
 	parts := strings.SplitN(rel, "/", 3)
@@ -281,7 +311,7 @@ func devOf(p string) int32 {
 
 // projectFindings judges each artifact folder in its project: git state, lock files, live use and age.
 func (e *Env) projectFindings(cands []candidate) []model.Finding {
-	var agg = map[string][]string{}
+	agg := map[string][]string{}
 	var direct []candidate
 	for _, c := range cands {
 		if artifactByName[c.kind].Aggregate {
@@ -298,7 +328,7 @@ func (e *Env) projectFindings(cands []candidate) []model.Finding {
 	sort.Strings(kinds)
 	for _, k := range kinds {
 		paths := agg[k]
-		u := measureAll(paths)
+		u := e.measureAll(paths)
 		if u.Bytes < e.Opt.MinBytes {
 			continue
 		}
@@ -316,7 +346,7 @@ func (e *Env) judgeArtifact(c candidate) *model.Finding {
 	a := artifactByName[c.kind]
 	proj := filepath.Dir(c.path)
 	if len(a.Markers) > 0 && !hasAny(proj, a.Markers) {
-		return nil // a folder with this name but no project marker can be anything, so it is not reported
+		return nil
 	}
 	top := GitTop(proj, e.Home)
 	safety := a.Safety
@@ -326,11 +356,10 @@ func (e *Env) judgeArtifact(c candidate) *model.Finding {
 		tracked, terr := Tracked(top, c.path)
 		ignored, ierr := Ignored(top, c.path)
 		if terr != nil || ierr != nil {
-			// git could not answer, so the folder can be committed source: never call it safe.
 			safety = model.Review
 			risks = append(risks, "git could not read "+e.Pretty(top)+", so the scan cannot tell whether this folder is committed. Run the verify command first.")
 		} else if tracked {
-			return nil // git tracks files here, so it is source code, not output
+			return nil
 		}
 		if terr == nil && ierr == nil && !ignored {
 			if a.MustIgnore {
@@ -373,7 +402,7 @@ func (e *Env) judgeArtifact(c candidate) *model.Finding {
 	if c.kind == ".venv" || c.kind == "venv" {
 		risks = append(risks, "Packages that you installed by hand with pip and did not write to a requirements file are lost.")
 	}
-	activity := projectActivity(proj)
+	activity := e.projectActivity(proj)
 	if top != "" {
 		if g := gitActivity(top); g.After(activity) {
 			activity = g
@@ -437,7 +466,6 @@ func hasAny(dir string, names []string) bool {
 	return false
 }
 
-// findLock looks for a lock file in the project and in its parents up to the repo root, for monorepos.
 func findLock(proj, top, home string, locks []string) string {
 	stop := top
 	if stop == "" {
@@ -478,12 +506,9 @@ func linkedPackages(nm string) []string {
 	return links
 }
 
-// junkIgnored are ignored names that hold only regenerable output.
 var junkIgnored = map[string]bool{".DS_Store": true, ".eslintcache": true}
-
 var secretName = regexp.MustCompile(`(?i)(^\.env($|\.)|\.(pem|key|p12|pfx|jks|keystore|mobileprovision|tfstate|tfvars|kdbx)$|credential|secret|token|id_rsa|id_ed25519)`)
 
-// precious lists git-ignored files in a worktree that are not regenerable output, such as .env or terraform.tfstate.
 func precious(wt string) []string {
 	out, err := probe.Run(60*time.Second, "git", "-C", wt, "status", "--porcelain", "--ignored", "--untracked-files=normal")
 	if err != nil {
@@ -510,7 +535,6 @@ func precious(wt string) []string {
 	return keep
 }
 
-// secretsIn lists files with secret-like names inside a build folder, such as build/release.keystore.
 func secretsIn(dir, rel string) []string {
 	var out []string
 	n := 0
@@ -527,24 +551,24 @@ func secretsIn(dir, rel string) []string {
 	return out
 }
 
-// gitActivity is the newest change to git state: staging, checkout, commit or fetch.
 func gitActivity(top string) time.Time {
 	var newest time.Time
+	futureLimit := time.Now().Add(time.Hour)
 	gitDir := filepath.Join(top, ".git")
 	if b, err := os.ReadFile(gitDir); err == nil {
 		gitDir = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
 	}
 	for _, f := range []string{"index", "HEAD", "logs/HEAD", "FETCH_HEAD"} {
-		if st, err := os.Stat(filepath.Join(gitDir, f)); err == nil && st.ModTime().After(newest) && st.ModTime().Before(time.Now().Add(time.Hour)) {
+		if st, err := os.Stat(filepath.Join(gitDir, f)); err == nil && st.ModTime().After(newest) && st.ModTime().Before(futureLimit) {
 			newest = st.ModTime()
 		}
 	}
 	return newest
 }
 
-// projectActivity is the newest change to a project file, outside artifact folders and .git.
 func projectActivity(proj string) time.Time {
 	var newest time.Time
+	futureLimit := time.Now().Add(time.Hour)
 	var walk func(dir string, depth int)
 	walk = func(dir string, depth int) {
 		ents, err := os.ReadDir(dir)
@@ -562,7 +586,7 @@ func projectActivity(proj string) time.Time {
 				}
 				continue
 			}
-			if info, err := en.Info(); err == nil && info.ModTime().After(newest) && info.ModTime().Before(time.Now().Add(time.Hour)) {
+			if info, err := en.Info(); err == nil && info.ModTime().After(newest) && info.ModTime().Before(futureLimit) {
 				newest = info.ModTime()
 			}
 		}
@@ -581,13 +605,13 @@ func (e *Env) worktreeFindings(dirs []string) []model.Finding {
 		}
 		gitdir := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(b)), "gitdir:"))
 		if !strings.Contains(gitdir, "/worktrees/") {
-			return nil // a submodule, not a worktree
+			return nil
 		}
 		main := filepath.Dir(filepath.Dir(filepath.Dir(gitdir)))
 		if !filepath.IsAbs(gitdir) {
 			main = filepath.Clean(filepath.Join(wt, main))
 		}
-		u := fsx.Measure(wt)
+		u := e.measure(wt)
 		if u.Bytes < e.Opt.MinBytes {
 			return nil
 		}
@@ -601,7 +625,12 @@ func (e *Env) worktreeFindings(dirs []string) []model.Finding {
 			safety = model.Risky
 		}
 		st, err := probe.Run(30*time.Second, "git", "-C", wt, "status", "--porcelain")
-		if err == nil && strings.TrimSpace(st) != "" {
+		if err != nil {
+			risks = append(risks, "git status failed in this worktree, so uncommitted changes are unknown.")
+			if safety == model.Safe {
+				safety = model.Review
+			}
+		} else if strings.TrimSpace(st) != "" {
 			n := strings.Count(st, "\n")
 			risks = append(risks, strconv.Itoa(n)+" files have uncommitted changes. They are lost on delete.")
 			safety = model.Risky

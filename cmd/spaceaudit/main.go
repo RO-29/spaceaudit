@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +35,7 @@ Usage:
   spaceaudit script [-o file]  review script: every command is commented out
   spaceaudit plan  [-o file]   plan for --level items: runs only verify lines, cleanup lines stay comments
   spaceaudit recheck [-i file] measure again only the items of the last scan (or of a saved .json/.html report)
+  spaceaudit render -f FMT     render a saved report (-i, default last scan) as html, md, script or plan without rescanning
   spaceaudit inventory         where the space goes: browsers and profiles, AI tools, languages, Downloads
   spaceaudit rules             print the rule catalog as Markdown
   spaceaudit version
@@ -51,6 +54,7 @@ func main() {
 	if su := os.Getenv("SUDO_USER"); su != "" && os.Geteuid() == 0 {
 		home = "/Users/" + su
 	}
+	defJobs := min(4, max(1, runtime.NumCPU()))
 	out := fs.String("o", "", "write to this file instead of the default")
 	verbose := fs.Bool("v", false, "show reasons, risks and commands in the terminal summary")
 	quick := fs.Bool("quick", false, "skip the full home walk (no project folders, worktrees or large files)")
@@ -59,16 +63,32 @@ func main() {
 	active := fs.Duration("active", 48*time.Hour, "a project edited within this time counts as active")
 	stale := fs.Int("stale-days", 30, "a project untouched for this many days counts as stale")
 	noDocker := fs.Bool("no-docker", false, "do not ask the Docker daemon")
-	jobs := fs.Int("jobs", 8, "parallel workers")
+	jobs := fs.Int("jobs", defJobs, "parallel workers")
+	lowPrio := fs.Bool("low-priority", false, "throttle CPU, workers and RAM for background or continuous scans")
+	noHistory := fs.Bool("no-history", false, "do not append this run to history.jsonl")
 	noOpen := fs.Bool("no-open", false, "do not open the HTML report after writing it")
 	askAccess := fs.Bool("ask-access", false, "without Full Disk Access, let macOS ask for Desktop, Documents, Downloads and app data (default: skip them silently)")
 	levels := fs.String("level", "", "only these levels, comma separated: safe,review,risky,keep (plan defaults to safe)")
 	fs.StringVar(&home, "home", home, "home folder to scan")
-	input := fs.String("i", "", "recheck: the report to compare against (default: the last scan)")
+	input := fs.String("i", "", "recheck/render: the report to read (default: the last scan)")
 	ids := fs.String("ids", "", "recheck: only these finding ids, comma separated")
 	asJSON := fs.Bool("json", false, "recheck: print JSON")
+	format := fs.String("f", "html", "render: output format (html, md, script, plan)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage); fs.PrintDefaults() }
 	_ = fs.Parse(args)
+
+	if *lowPrio {
+		fsx.SetLowPriority()
+		debug.SetGCPercent(50)
+		debug.SetMemoryLimit(64 << 20)
+		runtime.GOMAXPROCS(min(2, max(1, runtime.NumCPU())))
+		if *jobs > 2 {
+			*jobs = 2
+		}
+	} else {
+		debug.SetGCPercent(60)
+		debug.SetMemoryLimit(256 << 20)
+	}
 
 	switch cmd {
 	case "help", "-h", "--help":
@@ -80,15 +100,17 @@ func main() {
 	case "rules":
 		rulesMarkdown(os.Stdout)
 		return
-	}
-
-	if cmd == "recheck" {
-		recheck(*input, *ids, *asJSON)
+	case "recheck":
+		recheck(*input, *ids, *asJSON, *jobs)
+		return
+	case "render":
+		renderSaved(*input, *format, *out, *levels, *noOpen)
 		return
 	}
+
 	tty := isatty.IsTerminal(os.Stderr.Fd())
 	o := scan.Options{Home: home, MinBytes: int64(*minMB) << 20, LargeBytes: int64(*largeGB * (1 << 30)),
-		ActiveFor: *active, StaleAfter: time.Duration(*stale) * 24 * time.Hour, Quick: *quick, NoDocker: *noDocker, Jobs: *jobs, AskAccess: *askAccess}
+		ActiveFor: *active, StaleAfter: time.Duration(*stale) * 24 * time.Hour, Quick: *quick, NoDocker: *noDocker, Jobs: *jobs, LowPriority: *lowPrio, AskAccess: *askAccess}
 	scheduled := os.Getenv("SPACEAUDIT_EVERY") != ""
 	o.Progress = func(s string) {
 		switch {
@@ -97,7 +119,7 @@ func main() {
 		case cmd == "json":
 			fmt.Fprintln(os.Stderr, "progress: "+s)
 		case scheduled && !strings.HasPrefix(s, "Walking the home folder:"):
-			fmt.Fprintln(os.Stderr, time.Now().Format(time.RFC3339)+" "+s) // the scheduled log shows each step
+			fmt.Fprintln(os.Stderr, time.Now().Format(time.RFC3339)+" "+s)
 		}
 	}
 	if cmd == "json" && !tty {
@@ -128,38 +150,50 @@ func main() {
 		fmt.Fprint(os.Stderr, "\r\033[K")
 	}
 	if !*quick {
-		if run, err := state.AppendHistory(r); err == nil {
-			r.Run = run
-		} else {
-			fmt.Fprintln(os.Stderr, "spaceaudit: could not add the scan to the history:", err)
+		if !*noHistory {
+			if run, err := state.AppendHistory(r); err == nil {
+				r.Run = run
+			} else {
+				fmt.Fprintln(os.Stderr, "spaceaudit: could not add the scan to the history:", err)
+			}
 		}
 		if err := state.Save(r); err != nil {
 			fmt.Fprintln(os.Stderr, "spaceaudit: could not save the scan for recheck:", err)
 		}
 	}
 	r.History = state.LoadHistory(120)
-	r.Every = os.Getenv("SPACEAUDIT_EVERY") // set by the scheduled job
-	if *levels == "" && cmd == "plan" {
-		*levels = "safe"
-	}
-	if *levels != "" {
-		want := map[string]bool{}
-		for _, l := range strings.Split(*levels, ",") {
-			want[strings.TrimSpace(l)] = true
-		}
-		var keep []model.Finding
-		for _, f := range r.Findings {
-			if want[string(f.Safety)] && (cmd != "plan" || len(f.Blockers) == 0) {
-				keep = append(keep, f)
-			}
-		}
-		r.Findings = keep
-		r.Totals = scan.Totals(keep)
-	}
+	r.Every = os.Getenv("SPACEAUDIT_EVERY")
+	r = filterByLevels(r, cmd, *levels)
 	path := *out
 	if path == "" {
 		path = def
 	}
+	writeReport(cmd, path, r, *verbose, *noOpen, tty)
+}
+
+func filterByLevels(r model.Report, cmd, levels string) model.Report {
+	if levels == "" && cmd == "plan" {
+		levels = "safe"
+	}
+	if levels == "" {
+		return r
+	}
+	want := map[string]bool{}
+	for _, l := range strings.Split(levels, ",") {
+		want[strings.TrimSpace(l)] = true
+	}
+	var keep []model.Finding
+	for _, f := range r.Findings {
+		if want[string(f.Safety)] && (cmd != "plan" || len(f.Blockers) == 0) {
+			keep = append(keep, f)
+		}
+	}
+	r.Findings = keep
+	r.Totals = scan.Totals(keep)
+	return r
+}
+
+func writeReport(cmd, path string, r model.Report, verbose, noOpen, tty bool) {
 	var w io.Writer = os.Stdout
 	if path != "" && path != "-" {
 		if err := safeTarget(path); err != nil {
@@ -174,7 +208,7 @@ func main() {
 	}
 	switch cmd {
 	case "scan":
-		report.Text(w, r, *verbose, w == os.Stdout && isatty.IsTerminal(os.Stdout.Fd()))
+		report.Text(w, r, verbose, w == os.Stdout && isatty.IsTerminal(os.Stdout.Fd()))
 	case "json":
 		if err := report.JSON(w, r); err != nil {
 			fail(err)
@@ -194,10 +228,31 @@ func main() {
 	}
 	if w != os.Stdout {
 		fmt.Fprintf(os.Stderr, "Wrote %s. Safe %s, review %s, risky %s. Nothing was deleted.\n", path, fsx.Human(r.Totals.Safe), fsx.Human(r.Totals.Review), fsx.Human(r.Totals.Risky))
-		if cmd == "html" && !*noOpen && tty {
+		if cmd == "html" && !noOpen && tty {
 			_ = exec.Command("/usr/bin/open", path).Start()
 		}
 	}
+}
+
+func renderSaved(input, format, outPath, levels string, noOpen bool) {
+	if input == "" {
+		input = state.LastPath()
+	}
+	r, err := state.Load(input)
+	if err != nil {
+		fail(fmt.Errorf("no saved scan to render (%v). Run a full scan first", err))
+	}
+	r.History = state.LoadHistory(120)
+	defs := map[string]string{"html": "spaceaudit-report.html", "md": "spaceaudit-report.md", "script": "spaceaudit-review.sh", "plan": "spaceaudit-plan.sh"}
+	def, ok := defs[format]
+	if !ok {
+		fail(fmt.Errorf("unknown render format %q (use html, md, script or plan)", format))
+	}
+	r = filterByLevels(r, format, levels)
+	if outPath == "" {
+		outPath = def
+	}
+	writeReport(format, outPath, r, false, noOpen, isatty.IsTerminal(os.Stderr.Fd()))
 }
 
 // safeTarget refuses to overwrite a file that an earlier spaceaudit run did not write.
@@ -215,7 +270,7 @@ func safeTarget(path string) error {
 	return nil
 }
 
-func recheck(input, ids string, asJSON bool) {
+func recheck(input, ids string, asJSON bool, jobs int) {
 	if input == "" {
 		input = state.LastPath()
 	}
@@ -231,7 +286,7 @@ func recheck(input, ids string, asJSON bool) {
 	}
 	tty := isatty.IsTerminal(os.Stderr.Fd())
 	var mu sync.Mutex
-	r := scan.Recheck(base, want, func(done, total int, title string, freed int64) {
+	r := scan.RecheckWithJobs(base, want, jobs, func(done, total int, title string, freed int64) {
 		mu.Lock()
 		defer mu.Unlock()
 		if tty {

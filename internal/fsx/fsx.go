@@ -31,8 +31,6 @@ type Usage struct {
 	Freeable int64 // what deleting everything would free: Bytes minus clone-shared blocks
 }
 
-// providerRoots are File Provider folders (iCloud Drive, Google Drive, Dropbox, OneDrive).
-// Opening them can download files or block on a privacy prompt, so the scan never opens them.
 var providerRoots = []string{"Library/Mobile Documents", "Library/CloudStorage", "Library/Containers/com.apple.CloudDocs.MobileDocumentsFileProvider"}
 
 // Provider reports whether p is a File Provider folder or is inside one.
@@ -49,17 +47,12 @@ func Provider(p, home string) bool {
 var Home string
 
 // NoPrompt is true when the scan must not touch folders that make macOS show a privacy prompt.
-// The scanner sets it when it has no Full Disk Access and the user did not ask for prompts.
 var NoPrompt bool
 
-// promptRoots are protected by macOS privacy controls: a read can show "would like to access" dialogs.
 var promptRoots = []string{"Desktop", "Documents", "Downloads"}
-
-// containerRoots hold other apps' data: macOS 14 and later ask before a program reads inside them.
 var containerRoots = []string{"Library/Containers", "Library/Group Containers"}
 
-// Blocked reports why the scan must not open p: "cloud" for File Provider folders,
-// "privacy" for folders that would show a macOS prompt, or "" when it is free to read.
+// Blocked reports why the scan must not open p: "cloud", "privacy", or "".
 func Blocked(p string) string {
 	if Home == "" {
 		return ""
@@ -84,8 +77,7 @@ func Blocked(p string) string {
 	return ""
 }
 
-// FullDiskAccess reports whether this process has Full Disk Access. Reading TCC.db needs it,
-// and a failed read never shows a prompt, so the check is silent.
+// FullDiskAccess reports whether this process has Full Disk Access without showing a prompt.
 func FullDiskAccess() bool {
 	for _, p := range []string{"/Library/Application Support/com.apple.TCC/TCC.db", filepath.Join(Home, "Library/Application Support/com.apple.TCC/TCC.db")} {
 		if f, err := os.Open(p); err == nil {
@@ -96,53 +88,115 @@ func FullDiskAccess() bool {
 	return false
 }
 
-// MeasureWithin is Measure that gives up only when the walk stalls: no new entry for the stall time.
-// A big folder takes as long as it needs; a syscall that blocks for good (a privacy prompt) is abandoned.
+// MeasureWithin gives up only when a walk stalls (no new entry for stall).
 func MeasureWithin(root string, stall time.Duration) Usage {
-	done := make(chan Usage, 1)
+	u, _ := measureWithStall(root, stall, time.Time{}, false)
+	return u
+}
+
+// MeasureOlderWithin measures only files older than cutoff, with the same guards as MeasureWithin.
+func MeasureOlderWithin(root string, cutoff time.Time, stall time.Duration) Usage {
+	u, _ := measureWithStall(root, stall, cutoff, false)
+	return u
+}
+
+// MeasureWithChildren walks root once and returns both root usage and each direct child's usage.
+func MeasureWithChildren(root string, stall time.Duration) (Usage, map[string]Usage) {
+	return measureWithStall(root, stall, time.Time{}, true)
+}
+
+func measureWithStall(root string, stall time.Duration, olderThan time.Time, withChildren bool) (Usage, map[string]Usage) {
+	if Blocked(root) != "" {
+		return Usage{Skipped: true}, nil
+	}
+	st, err := os.Lstat(root)
+	if err != nil {
+		return Usage{}, nil
+	}
+	rootSys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return Usage{Exists: true}, nil
+	}
+	futureLimit := time.Now().Add(24 * time.Hour)
+	if !st.IsDir() {
+		var u Usage
+		u.Exists = true
+		if olderThan.IsZero() || st.ModTime().Before(olderThan) {
+			add(&u, root, st, rootSys, nil, futureLimit)
+		}
+		return u, nil
+	}
+	type result struct {
+		u        Usage
+		children map[string]Usage
+	}
+	done := make(chan result, 1)
 	var seen, bytes atomic.Int64
-	go func() { done <- measure(root, &seen, &bytes) }()
+	var stop atomic.Bool
+	go func() {
+		u, ch := walkDir(root, rootSys.Dev, olderThan, withChildren, futureLimit, &seen, &bytes, &stop)
+		done <- result{u, ch}
+	}()
+	interval := time.Second
+	if stall > 0 && stall/2 < interval {
+		interval = max(50*time.Millisecond, stall/2)
+	}
 	last, lastAt := int64(-1), time.Now()
-	tick := time.NewTicker(time.Second)
+	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
 		select {
-		case u := <-done:
-			return u
+		case r := <-done:
+			return r.u, r.children
 		case <-tick.C:
 			if n := seen.Load(); n != last {
 				last, lastAt = n, time.Now()
 			} else if time.Since(lastAt) > stall {
-				return Usage{Exists: true, TimedOut: true, Bytes: bytes.Load(), Freeable: bytes.Load()}
+				stop.Store(true)
+				b := bytes.Load()
+				return Usage{Exists: true, TimedOut: true, Bytes: b, Freeable: b}, nil
 			}
 		}
 	}
 }
 
 // Measure walks root on one device. Hard links are counted once.
-func Measure(root string) Usage { return measure(root, nil, nil) }
-
-func measure(root string, seenN, bytesN *atomic.Int64) Usage {
-	var u Usage
+func Measure(root string) Usage {
 	if Blocked(root) != "" {
-		u.Skipped = true // checked before any syscall: even an lstat inside a protected folder can prompt
-		return u
+		return Usage{Skipped: true}
 	}
 	st, err := os.Lstat(root)
 	if err != nil {
-		return u
+		return Usage{}
 	}
-	u.Exists = true
 	rootSys, ok := st.Sys().(*syscall.Stat_t)
 	if !ok {
-		return u
+		return Usage{Exists: true}
 	}
+	futureLimit := time.Now().Add(24 * time.Hour)
 	if !st.IsDir() {
-		add(&u, root, st, rootSys, nil)
+		var u Usage
+		u.Exists = true
+		add(&u, root, st, rootSys, nil, futureLimit)
 		return u
 	}
-	seen := map[uint64]bool{}
+	u, _ := walkDir(root, rootSys.Dev, time.Time{}, false, futureLimit, nil, nil, nil)
+	return u
+}
+
+func walkDir(root string, rootDev int32, olderThan time.Time, withChildren bool, futureLimit time.Time, seenN, bytesN *atomic.Int64, stop *atomic.Bool) (Usage, map[string]Usage) {
+	u := Usage{Exists: true}
+	var children map[string]Usage
+	var prefix string
+	if withChildren {
+		children = map[string]Usage{}
+		prefix = strings.TrimSuffix(root, "/") + "/"
+	}
+	var seen map[uint64]bool
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if stop != nil && stop.Load() {
+			return fs.SkipAll
+		}
 		if seenN != nil {
 			seenN.Add(1)
 		}
@@ -163,20 +217,51 @@ func measure(root string, seenN, bytesN *atomic.Int64) Usage {
 		if !ok {
 			return nil
 		}
-		if d.IsDir() && (sys.Dev != rootSys.Dev || (p != root && Blocked(p) != "")) {
+		if d.IsDir() && (sys.Dev != rootDev || (p != root && Blocked(p) != "")) {
 			return fs.SkipDir
 		}
-		before := u.Bytes
-		add(&u, p, info, sys, seen)
+		if !olderThan.IsZero() && (d.IsDir() || !info.ModTime().Before(olderThan)) {
+			return nil
+		}
+		if sys.Nlink > 1 && !info.IsDir() {
+			if seen == nil {
+				seen = map[uint64]bool{}
+			}
+		}
+		beforeB, beforeF, beforeC := u.Bytes, u.Freeable, u.Cloned
+		beforeFiles, beforeDenied, beforeDataless, beforeShared, beforeLinks := u.Files, u.Denied, u.Dataless, u.Shared, u.Symlinks
+		add(&u, p, info, sys, seen, futureLimit)
 		if bytesN != nil {
-			bytesN.Add(u.Bytes - before)
+			bytesN.Add(u.Bytes - beforeB)
+		}
+		if withChildren && p != root {
+			if rel, ok := strings.CutPrefix(p, prefix); ok {
+				name := rel
+				if idx := strings.IndexByte(rel, '/'); idx >= 0 {
+					name = rel[:idx]
+				}
+				cu := children[name]
+				cu.Exists = true
+				cu.Bytes += u.Bytes - beforeB
+				cu.Freeable += u.Freeable - beforeF
+				cu.Cloned += u.Cloned - beforeC
+				cu.Files += u.Files - beforeFiles
+				cu.Denied += u.Denied - beforeDenied
+				cu.Dataless += u.Dataless - beforeDataless
+				cu.Shared += u.Shared - beforeShared
+				cu.Symlinks += u.Symlinks - beforeLinks
+				if m := info.ModTime(); m.After(cu.Newest) && !m.After(futureLimit) {
+					cu.Newest = m
+				}
+				children[name] = cu
+			}
 		}
 		return nil
 	})
-	return u
+	return u, children
 }
 
-func add(u *Usage, p string, info fs.FileInfo, sys *syscall.Stat_t, seen map[uint64]bool) {
+func add(u *Usage, p string, info fs.FileInfo, sys *syscall.Stat_t, seen map[uint64]bool, futureLimit time.Time) {
 	if info.Mode()&fs.ModeSymlink != 0 {
 		u.Symlinks++
 	}
@@ -202,7 +287,7 @@ func add(u *Usage, p string, info fs.FileInfo, sys *syscall.Stat_t, seen map[uin
 			u.Freeable -= b - priv
 		}
 	}
-	if m := info.ModTime(); m.After(u.Newest) && !m.After(time.Now().Add(24*time.Hour)) {
+	if m := info.ModTime(); m.After(u.Newest) && !m.After(futureLimit) {
 		u.Newest = m
 	}
 }
@@ -224,7 +309,6 @@ func Expand(p, home string) string {
 }
 
 // Glob expands ~ and wildcards and returns only paths that exist and may be read.
-// A pattern that reaches into a blocked folder is not expanded at all, because expanding it reads there.
 func Glob(pattern, home string) []string {
 	pattern = Expand(pattern, home)
 	wild := strings.ContainsAny(pattern, "*?[")

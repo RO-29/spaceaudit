@@ -27,7 +27,7 @@ install)
 <dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
-  <array><string>$BIN</string><string>html</string><string>-o</string><string>$OUT</string><string>--no-open</string></array>
+  <array><string>$BIN</string><string>html</string><string>--low-priority</string><string>-o</string><string>$OUT</string><string>--no-open</string></array>
   <key>EnvironmentVariables</key>
   <dict><key>SPACEAUDIT_EVERY</key><string>${HOURS}h</string><key>HOME</key><string>$HOME</string></dict>
   <key>StartInterval</key><integer>$((HOURS * 3600))</integer>

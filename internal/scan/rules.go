@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/RO-29/spaceaudit/internal/fsx"
@@ -154,9 +153,11 @@ func (e *Env) staticRules() ([]model.Finding, []string) {
 	}
 	res := parallel(e.Opt.Jobs, len(jobs), func(i int) *model.Finding {
 		j := jobs[i]
-		u := measureAll(j.paths)
+		var u fsx.Usage
 		if j.r.OlderDays > 0 {
 			u = measureOlder(j.paths, e.Now.Add(-time.Duration(j.r.OlderDays)*24*time.Hour))
+		} else {
+			u = e.measureAll(j.paths)
 		}
 		if !u.TimedOut && u.Bytes < e.Opt.MinBytes && j.r.Safety != model.Keep {
 			return nil
@@ -174,12 +175,14 @@ func (e *Env) staticRules() ([]model.Finding, []string) {
 
 const measureLimit = time.Minute // stall limit, not a total limit
 
-func measureAll(paths []string) fsx.Usage {
+// measureOlder counts only files older than cutoff, respecting Blocked, single-device and stall limits.
+func measureOlder(paths []string, cutoff time.Time) fsx.Usage {
 	var t fsx.Usage
-	for _, p := range paths {
-		u := fsx.MeasureWithin(p, measureLimit)
+	for _, root := range paths {
+		u := fsx.MeasureOlderWithin(root, cutoff, measureLimit)
 		t.TimedOut = t.TimedOut || u.TimedOut
 		t.Skipped = t.Skipped || u.Skipped
+		t.Exists = t.Exists || u.Exists
 		t.Bytes += u.Bytes
 		t.Files += u.Files
 		t.Denied += u.Denied
@@ -193,26 +196,6 @@ func measureAll(paths []string) fsx.Usage {
 		}
 	}
 	return t
-}
-
-// measureOlder counts only files older than cutoff, for rules whose command uses find -mtime.
-func measureOlder(paths []string, cutoff time.Time) fsx.Usage {
-	var u fsx.Usage
-	for _, root := range paths {
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			if info, err := d.Info(); err == nil && info.ModTime().Before(cutoff) {
-				if sys, ok := info.Sys().(*syscall.Stat_t); ok {
-					u.Bytes += sys.Blocks * 512
-					u.Files++
-				}
-			}
-			return nil
-		})
-	}
-	return u
 }
 
 func isClaimed(p string, claimed []string) bool {
@@ -241,7 +224,7 @@ func (e *Env) cacheChildren(claimed []string) []model.Finding {
 	}
 	return parallel(e.Opt.Jobs, len(items), func(i int) *model.Finding {
 		it := items[i]
-		u := fsx.Measure(it.path)
+		u := e.measure(it.path)
 		if u.Bytes < e.Opt.MinBytes {
 			return nil
 		}
@@ -282,10 +265,8 @@ var webCacheNames = map[string]model.Safety{
 	"ScriptCache": model.Review, "CacheStorage": model.Review,
 }
 
-// webCacheDeny are apps whose folders can hold real data under a cache-like name.
 var webCacheDeny = []string{"Signal", "Telegram Desktop", "Blackmagic Design", "1Password", "Bitwarden", "KeePassXC", "Adobe", "DriveFS", "Obsidian", "Logseq"}
 
-// chromiumProfile reports whether dir looks like a Chromium or Electron profile, so a folder named Cache in it is a web cache.
 func chromiumProfile(dir string) bool {
 	n := 0
 	for _, m := range []string{"Preferences", "Local State", "Local Storage", "Session Storage", "IndexedDB", "Cookies", "Network", "blob_storage", "Code Cache", "GPUCache", "DIPS"} {
@@ -327,7 +308,7 @@ func (e *Env) webCaches(claimed []string) []model.Finding {
 				return true
 			}
 			if name != "component_crx_cache" && !chromiumProfile(filepath.Dir(p)) {
-				return false // a folder named Cache in an app that is not Chromium can be real data
+				return false
 			}
 			if s == model.Safe {
 				safe = append(safe, p)
@@ -337,7 +318,7 @@ func (e *Env) webCaches(claimed []string) []model.Finding {
 		name := filepath.Base(app)
 		var fs []model.Finding
 		if len(safe) > 0 {
-			u := measureAll(safe)
+			u := e.measureAll(safe)
 			if u.Bytes >= e.Opt.MinBytes {
 				r := Rule{ID: "web-cache", Category: catBrowser, Title: name + " web caches", Safety: model.Safe,
 					Reasons: []string{"These are Chromium HTTP, code and GPU caches. The app rebuilds them."},
@@ -349,7 +330,7 @@ func (e *Env) webCaches(claimed []string) []model.Finding {
 			}
 		}
 		if len(sw) > 0 {
-			u := measureAll(sw)
+			u := e.measureAll(sw)
 			if u.Bytes >= e.Opt.MinBytes {
 				r := Rule{ID: "service-worker", Category: catBrowser, Title: name + " service worker storage", Safety: model.Review,
 					Reasons: []string{"Web apps keep offline copies of their files here."},
@@ -364,7 +345,6 @@ func (e *Env) webCaches(claimed []string) []model.Finding {
 	})
 }
 
-// blockApp marks a finding when the app that owns the folder runs now.
 func (e *Env) blockApp(f *model.Finding, appDir string) {
 	if users := e.UsersOf(appDir); len(users) > 0 && len(f.Blockers) == 0 {
 		f.Blockers = append(f.Blockers, "Quit the app first. Open now by "+strings.Join(limit(users, 3), ", ")+".")
@@ -374,7 +354,6 @@ func (e *Env) blockApp(f *model.Finding, appDir string) {
 	}
 }
 
-// findNamed returns the first folder with this name within depth levels, or "".
 func findNamed(root, name string, depth int) string {
 	found := ""
 	walkDepth(root, depth, func(p, n string) bool {
@@ -386,7 +365,6 @@ func findNamed(root, name string, depth int) string {
 	return found
 }
 
-// walkDepth calls fn for each folder up to depth. fn returns true to stop descent into that folder.
 func walkDepth(root string, depth int, fn func(p, name string) bool) {
 	if depth == 0 || fsx.Blocked(root) != "" {
 		return
@@ -415,7 +393,7 @@ var editors = []struct{ name, support, ext string }{
 	{"VSCodium", "VSCodium", "~/.vscode-oss/extensions"},
 }
 
-// editorLeftovers finds workspace state for folders that no longer exist and extension versions that are not installed.
+// editorLeftovers finds workspace state for deleted folders and stale extension versions.
 func (e *Env) editorLeftovers() []model.Finding {
 	var out []model.Finding
 	for _, ed := range editors {
@@ -431,7 +409,7 @@ func (e *Env) editorLeftovers() []model.Finding {
 				}
 			}
 			if len(orphans) > 0 {
-				u := measureAll(orphans)
+				u := e.measureAll(orphans)
 				if u.Bytes >= e.Opt.MinBytes {
 					r := Rule{ID: "workspace-orphans", Category: catIDE, Title: ed.name + " state for deleted folders", Safety: model.Safe,
 						Reasons: []string{strconv.Itoa(len(orphans)) + " workspace state folders point at project folders that no longer exist."},
@@ -443,7 +421,7 @@ func (e *Env) editorLeftovers() []model.Finding {
 		}
 		extDir := fsx.Expand(ed.ext, e.Home)
 		if stale := staleExtensions(extDir); len(stale) > 0 {
-			u := measureAll(stale)
+			u := e.measureAll(stale)
 			if u.Bytes >= e.Opt.MinBytes {
 				r := Rule{ID: "old-extensions", Category: catIDE, Title: ed.name + " old extension versions", Safety: model.Safe,
 					Reasons: []string{strconv.Itoa(len(stale)) + " extension folders are not in extensions.json, so the editor does not load them. They are old versions left after updates."},

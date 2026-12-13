@@ -26,7 +26,6 @@ type proc struct {
 	started time.Time
 }
 
-// cause groups deleted-but-open files by why they exist, because each cause has a different fix.
 type cause struct {
 	key, title, reason, action, restore string
 	safety                              model.Safety
@@ -35,25 +34,54 @@ type cause struct {
 
 // deletedOpen explains deleted files that running programs still hold, grouped by cause and by program.
 func (e *Env) deletedOpen() []model.Finding {
-	out, err := probe.Run(60*time.Second, "lsof", "-nP", "+L1")
-	if err != nil {
-		return nil
-	}
 	var files []heldFile
 	seen := map[string]bool{}
-	for _, line := range strings.Split(out, "\n")[1:] {
-		f := strings.Fields(line)
-		if len(f) < 10 || f[4] != "REG" {
-			continue
+	var pid int
+	var cmd, fd, typ, dev, ino, path string
+	var size int64
+	flush := func() {
+		if fd == "" || typ != "REG" {
+			return
 		}
-		key := f[5] + ":" + f[8] // one file mapped by many processes counts once
-		if seen[key] {
-			continue
+		key := dev + ":" + ino
+		if ino == "" {
+			key = dev + ":" + path
 		}
-		seen[key] = true
-		size, _ := strconv.ParseInt(f[6], 10, 64)
-		pid, _ := strconv.Atoi(f[1])
-		files = append(files, heldFile{pid: pid, cmd: f[0], fd: f[3], size: size, path: strings.Join(f[9:], " ")})
+		if !seen[key] {
+			seen[key] = true
+			files = append(files, heldFile{pid: pid, cmd: cmd, fd: fd, size: size, path: path})
+		}
+		fd, typ, dev, ino, path, size = "", "", "", "", "", 0
+	}
+	err := probe.Stream(60*time.Second, func(line string) {
+		if line == "" {
+			return
+		}
+		switch line[0] {
+		case 'p':
+			flush()
+			pid, _ = strconv.Atoi(line[1:])
+			cmd = ""
+		case 'c':
+			cmd = line[1:]
+		case 'f':
+			flush()
+			fd = line[1:]
+		case 't':
+			typ = line[1:]
+		case 'D':
+			dev = line[1:]
+		case 's':
+			size, _ = strconv.ParseInt(line[1:], 10, 64)
+		case 'i':
+			ino = line[1:]
+		case 'n':
+			path = line[1:]
+		}
+	}, "lsof", "-nP", "+L1", "-F", "pcftsiDn")
+	flush()
+	if err != nil && len(files) == 0 {
+		return nil
 	}
 	procs := processTable()
 	tmp := strings.TrimSuffix(os.TempDir(), "/")
@@ -68,45 +96,47 @@ func (e *Env) deletedOpen() []model.Finding {
 	}
 	for _, h := range files {
 		exe := procs[h.pid].exe
+		var c *cause
 		switch {
 		case strings.Contains(h.path, ".app/Contents/") && h.fd == "txt" || strings.Contains(h.path, ".app/Contents/Resources/app/"):
 			app := appName(h.path)
-			get("app:"+app, func() *cause {
+			c = get("app:"+app, func() *cause {
 				return &cause{key: "updated-app", title: app + " runs an old version after an update", safety: model.Review,
 					reason: app + " updated itself while it was running. The old program files are deleted, but the running copy keeps them on disk.",
 					action: "Quit " + app + " and open it again. If it shows Restart to Update, use that.", restore: "Nothing to restore: the new version starts."}
-			}).files = append(groups["app:"+app].files, h)
+			})
 		case strings.Contains(h.path, "/.local/share/claude/versions/"):
-			get("claude", func() *cause {
+			c = get("claude", func() *cause {
 				return &cause{key: "old-cli", title: "Claude Code sessions run old versions", safety: model.Review,
 					reason: "Claude Code updated itself. Sessions that were open before the update keep running the old binary until they end.",
 					action: "Finish and exit these Claude Code sessions when their work is done. New sessions use the new version. Do not kill a session that is working.", restore: "Start a new claude session."}
-			}).files = append(groups["claude"].files, h)
+			})
 		case strings.Contains(h.path, "/extensions/") && (strings.Contains(h.path, "/.vscode") || strings.Contains(h.path, "/.cursor") || strings.Contains(h.path, "/.windsurf")):
-			get("ext", func() *cause {
+			c = get("ext", func() *cause {
 				return &cause{key: "old-extension", title: "Editor extensions run old versions after an update", safety: model.Review,
 					reason: "These extensions updated, but the extension host still runs the old binaries.",
 					action: "In the editor, run Developer: Reload Window (or quit and open the editor).", restore: "Nothing to restore."}
-			}).files = append(groups["ext"].files, h)
+			})
 		case h.fd != "txt" && (strings.HasPrefix(h.path, tmp) || strings.HasPrefix(h.path, "/private/var/folders/") && strings.Contains(h.path, "/T/")):
-			get("tmp", func() *cause {
+			c = get("tmp", func() *cause {
 				return &cause{key: "temp", title: "Temporary files that apps deleted on purpose", safety: model.Keep,
 					reason: "Browsers and Electron apps make a temporary file, delete it at once and keep using it. This is normal. The space returns when the app quits.",
 					action: "No action is needed. Quitting the app frees it."}
-			}).files = append(groups["tmp"].files, h)
+			})
 		case strings.HasPrefix(h.path, "/System/") || strings.Contains(h.path, "com.apple.LaunchServices") || strings.HasPrefix(h.path, "/private/var/db/") || strings.HasPrefix(exe, "/System/") || strings.HasPrefix(exe, "/usr/libexec/") || !strings.HasPrefix(h.path, "/"):
-			get("system", func() *cause {
+			c = get("system", func() *cause {
 				return &cause{key: "system", title: "macOS system files held by system services", safety: model.Keep,
 					reason: "macOS services keep old copies of system databases (LaunchServices, Spotlight resources). macOS frees them when the services restart.",
 					action: "No action is needed. A restart or log out frees it."}
-			}).files = append(groups["system"].files, h)
+			})
 		default:
-			get("other", func() *cause {
+			c = get("other", func() *cause {
 				return &cause{key: "other", title: "Other deleted files that programs hold open", safety: model.Review,
 					reason: "These programs keep files open that were deleted. The space returns when each program closes them.",
 					action: "Quit and open each listed program again when its work is done.", restore: "Nothing to restore."}
-			}).files = append(groups["other"].files, h)
+			})
 		}
+		c.files = append(c.files, h)
 	}
 	var res []model.Finding
 	for k, g := range groups {
@@ -182,7 +212,6 @@ func fdNote(fd string) string {
 	return ""
 }
 
-// appName returns "Visual Studio Code" for a path inside "/Applications/Visual Studio Code.app/...".
 func appName(p string) string {
 	i := strings.Index(p, ".app/")
 	if i < 0 {
@@ -200,7 +229,6 @@ func cmdOf(fs []heldFile, pid int) string {
 	return "process"
 }
 
-// processTable maps pid to the full program path and start time.
 func processTable() map[int]proc {
 	out, err := probe.Run(15*time.Second, "ps", "-axo", "pid=,lstart=,comm=")
 	m := map[int]proc{}

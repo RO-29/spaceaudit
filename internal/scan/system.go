@@ -14,8 +14,20 @@ import (
 	"github.com/RO-29/spaceaudit/internal/probe"
 )
 
-// volume reads the data volume numbers with df.
+// volume reads the data volume numbers directly via statfs, falling back to df if needed.
 func volume(home string) model.Volume {
+	for _, m := range []string{home, "/System/Volumes/Data", "/"} {
+		if m == "" {
+			continue
+		}
+		if total, used, avail, ok := fsx.StatFS(m); ok {
+			mount := m
+			if m == home && fsx.Exists("/System/Volumes/Data") && devOf(home) == devOf("/System/Volumes/Data") {
+				mount = "/System/Volumes/Data"
+			}
+			return model.Volume{Mount: mount, Total: total, Used: used, Available: avail}
+		}
+	}
 	for _, m := range []string{"/System/Volumes/Data", home, "/"} {
 		out, err := probe.Run(10*time.Second, "df", "-k", m)
 		if err != nil {
@@ -35,7 +47,6 @@ func volume(home string) model.Volume {
 	return model.Volume{}
 }
 
-// mdTime reads one Spotlight date attribute. Spotlight can be off, so a zero time means unknown.
 func mdTime(attr, p string) time.Time {
 	out, err := probe.Run(10*time.Second, "mdls", "-raw", "-name", attr, p)
 	if err != nil {
@@ -74,13 +85,13 @@ func (e *Env) apps() []model.Finding {
 	}
 	return parallel(e.Opt.Jobs, len(paths), func(i int) *model.Finding {
 		p := paths[i]
-		u := fsx.Measure(p)
+		u := e.measure(p)
 		if u.Bytes < 200<<20 || u.Bytes < e.Opt.MinBytes {
 			return nil
 		}
 		name := strings.TrimSuffix(filepath.Base(p), ".app")
 		if len(e.UsersOf(p)) > 0 {
-			return nil // it runs now, so it is in use
+			return nil
 		}
 		used, source := mdTime("kMDItemLastUsedDate", p), "Spotlight kMDItemLastUsedDate"
 		if d := e.appDataTime(p, name); d.After(used) {
@@ -133,8 +144,6 @@ func (e *Env) apps() []model.Finding {
 	})
 }
 
-// appDataTime is the newest change in the folders an app writes when it runs.
-// Spotlight can be off or read-only, so this is the second signal for "last used".
 func (e *Env) appDataTime(app, name string) time.Time {
 	id, _ := probe.Run(5*time.Second, "plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", filepath.Join(app, "Contents/Info.plist"))
 	id = strings.TrimSpace(id)
@@ -148,7 +157,7 @@ func (e *Env) appDataTime(app, name string) time.Time {
 	cands = append(cands, filepath.Join(e.Home, "Library/Application Support", name))
 	for _, c := range cands {
 		if fsx.Blocked(c) != "" {
-			continue // another app's container: reading it can show a privacy prompt
+			continue
 		}
 		if st, err := os.Stat(c); err == nil && st.ModTime().After(newest) && st.ModTime().Before(e.Now.Add(time.Hour)) {
 			newest = st.ModTime()
@@ -179,7 +188,7 @@ func (e *Env) downloads() []model.Finding {
 		if d.IsDir() {
 			for _, ext := range bundleExt {
 				if strings.HasSuffix(d.Name(), ext) {
-					return filepath.SkipDir // a file inside a bundle is part of it, never a separate delete
+					return filepath.SkipDir
 				}
 			}
 		}
@@ -190,10 +199,10 @@ func (e *Env) downloads() []model.Finding {
 		}
 		return nil
 	})
-	installed := installedApps()
+	installed := installedApps(e.Home)
 	return parallel(e.Opt.Jobs, len(files), func(i int) *model.Finding {
 		p := files[i]
-		u := fsx.Measure(p)
+		u := e.measure(p)
 		if u.Bytes < e.Opt.MinBytes {
 			return nil
 		}
@@ -237,6 +246,7 @@ func (e *Env) downloads() []model.Finding {
 		default:
 			f.Risks = append(f.Risks, "This is a personal file. Only you can tell whether you still need it.")
 		}
+		e.annotate(&f, u)
 		return &f
 	})
 }
@@ -250,9 +260,9 @@ func squash(s string) string {
 	return s
 }
 
-func installedApps() []string {
+func installedApps(home string) []string {
 	var names []string
-	for _, dir := range []string{"/Applications", filepath.Join(os.Getenv("HOME"), "Applications")} {
+	for _, dir := range []string{"/Applications", filepath.Join(home, "Applications")} {
 		m, _ := filepath.Glob(filepath.Join(dir, "*.app"))
 		for _, p := range m {
 			names = append(names, strings.TrimSuffix(filepath.Base(p), ".app"))
@@ -261,9 +271,6 @@ func installedApps() []string {
 	return names
 }
 
-var wordRe = regexp.MustCompile(`[A-Za-z]{3,}`)
-
-// matchInstalled needs the whole app name (spaces ignored) in the file name, not only the first word.
 func matchInstalled(file string, apps []string) string {
 	f := strings.ToLower(strings.ReplaceAll(file, " ", ""))
 	for _, a := range apps {
@@ -342,7 +349,7 @@ func (e *Env) containers() []model.Finding {
 	var out []model.Finding
 	for _, v := range vmDisks {
 		for _, p := range fsx.Glob(v.glob, e.Home) {
-			u := fsx.Measure(p)
+			u := e.measure(p)
 			if u.Bytes < e.Opt.MinBytes {
 				continue
 			}
@@ -419,7 +426,6 @@ func parseSize(s string) int64 {
 
 var brewFree = regexp.MustCompile(`free approximately ([\d.]+\s*[KMGT]?B)`)
 
-// homebrew asks brew what cleanup would remove, without removing it.
 func (e *Env) homebrew() []model.Finding {
 	if !haveTool("brew") {
 		return nil
@@ -448,7 +454,6 @@ func (e *Env) homebrew() []model.Finding {
 	}}
 }
 
-// systemFacts checks the things that make a delete free less space than expected.
 func (e *Env) systemFacts() []model.Finding {
 	var out []model.Finding
 	if snaps, err := probe.Run(20*time.Second, "tmutil", "listlocalsnapshots", "/"); err == nil {
@@ -469,7 +474,7 @@ func (e *Env) systemFacts() []model.Finding {
 	out = append(out, e.deletedOpen()...)
 	out = append(out, e.simRuntimes()...)
 	tmp := os.TempDir()
-	if u := fsx.Measure(tmp); u.Bytes >= e.Opt.MinBytes {
+	if u := e.measure(tmp); u.Bytes >= e.Opt.MinBytes {
 		out = append(out, model.Finding{
 			ID: id("tmp"), Rule: "user-temp", Category: catSystem, Title: "Your temporary folder", Paths: []string{tmp}, Bytes: u.Bytes, Files: u.Files,
 			Safety: model.Review, Confidence: "medium", Modified: u.Newest,

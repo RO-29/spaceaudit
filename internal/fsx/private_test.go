@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // A clone made with cp -c shares every block, so deleting either copy frees almost nothing.
@@ -41,5 +42,60 @@ func TestPrivateSizeSeesClones(t *testing.T) {
 	}
 	if u.Freeable > 10<<20 || u.Freeable < 7<<20 {
 		t.Errorf("Measure.Freeable = %d, want about 8 MB (only c frees space)", u.Freeable)
+	}
+}
+
+func TestMeasureWithChildrenMatchesMeasure(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{"a/1.bin", "a/sub/2.bin", "b/3.bin", "top.bin"} {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 4096), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, kids := MeasureWithChildren(dir, 5*time.Second)
+	want := Measure(dir)
+	if root.Files != want.Files || root.Bytes != want.Bytes {
+		t.Fatalf("root mismatch: got %+v, want %+v", root, want)
+	}
+	for _, k := range []string{"a", "b", "top.bin"} {
+		w := Measure(filepath.Join(dir, k))
+		g := kids[k]
+		if g.Files != w.Files || g.Bytes != w.Bytes {
+			t.Errorf("child %s mismatch: got %+v, want %+v", k, g, w)
+		}
+	}
+}
+
+func TestMeasureOlderWithin(t *testing.T) {
+	dir := t.TempDir()
+	oldFile := filepath.Join(dir, "old.bin")
+	newFile := filepath.Join(dir, "new.bin")
+	linkFile := filepath.Join(dir, "old-link.bin")
+	if err := os.WriteFile(oldFile, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newFile, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(oldFile, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-30 * 24 * time.Hour)
+	_ = os.Chtimes(oldFile, past, past)
+	u := MeasureOlderWithin(dir, time.Now().Add(-7*24*time.Hour), 5*time.Second)
+	wantOne := Measure(oldFile)
+	if u.Files != 2 || u.Bytes != wantOne.Bytes || u.Shared != wantOne.Bytes {
+		t.Fatalf("want hard-link dedup (%d bytes, %d shared, 2 files), got %+v", wantOne.Bytes, wantOne.Bytes, u)
+	}
+}
+
+func TestStatFS(t *testing.T) {
+	total, used, avail, ok := StatFS(t.TempDir())
+	if !ok || total <= 0 || avail < 0 || used < 0 {
+		t.Fatalf("StatFS failed: total=%d used=%d avail=%d ok=%v", total, used, avail, ok)
 	}
 }

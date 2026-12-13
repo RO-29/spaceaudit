@@ -4,6 +4,7 @@ package scan
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,8 +23,13 @@ var Version = "dev"
 // Run performs one full read-only scan.
 func Run(o Options) model.Report {
 	start := time.Now()
-	if o.Jobs <= 0 {
-		o.Jobs = 8
+	if o.LowPriority {
+		fsx.SetLowPriority()
+		if o.Jobs <= 0 || o.Jobs > 2 {
+			o.Jobs = 2
+		}
+	} else if o.Jobs <= 0 {
+		o.Jobs = min(4, max(1, runtime.NumCPU()))
 	}
 	if o.Progress == nil {
 		o.Progress = func(string) {}
@@ -84,12 +90,17 @@ func Run(o Options) model.Report {
 	st, claimed := e.staticRules()
 	findings = append(findings, st...)
 	step(2, "")
-	findings = append(findings, e.cacheChildren(claimed)...)
-	findings = append(findings, e.webCaches(claimed)...)
-	findings = append(findings, e.sandboxWebCaches(claimed)...)
-	findings = append(findings, e.sandboxCaches(claimed)...)
-	findings = append(findings, e.editorLeftovers()...)
-	findings = append(findings, e.nodeVersions()...)
+	step2 := append([]model.Finding{}, e.cacheChildren(claimed)...)
+	step2 = append(step2, e.webCaches(claimed)...)
+	step2 = append(step2, e.sandboxWebCaches(claimed)...)
+	step2 = append(step2, e.sandboxCaches(claimed)...)
+	step2 = append(step2, e.editorLeftovers()...)
+	step2 = append(step2, e.nodeVersions()...)
+	findings = append(findings, step2...)
+	allClaimed := append([]string{}, claimed...)
+	for _, f := range step2 {
+		allClaimed = append(allClaimed, f.Paths...)
+	}
 	step(3, "")
 	findings = append(findings, e.homebrew()...)
 	findings = append(findings, e.containers()...)
@@ -102,7 +113,7 @@ func Run(o Options) model.Report {
 	var cands []candidate
 	if !o.Quick {
 		step(6, "")
-		w := e.walkHome()
+		w := e.walkHomeClaimed(allClaimed)
 		cands = w.cands
 		step(7, strconv.Itoa(len(w.cands))+" build folders, "+strconv.Itoa(len(w.worktrees))+" worktrees")
 		findings = append(findings, e.projectFindings(w.cands)...)
@@ -123,7 +134,15 @@ func Run(o Options) model.Report {
 		e.warn(strconv.Itoa(dropped) + " findings were dropped because their paths hold control characters (such as a line break). Commands for such paths are unsafe to copy. Inspect them by hand.")
 	}
 	step(len(steps)-1, "")
-	rep.Inventories = []model.Inventory{e.browserInventory(), e.aiInventory(), e.languageInventory(cands), e.downloadsInventory()}
+	invs := make([]model.Inventory, 4)
+	var invWG sync.WaitGroup
+	invWG.Add(4)
+	go func() { defer invWG.Done(); invs[0] = e.browserInventory() }()
+	go func() { defer invWG.Done(); invs[1] = e.aiInventory() }()
+	go func() { defer invWG.Done(); invs[2] = e.languageInventory(cands) }()
+	go func() { defer invWG.Done(); invs[3] = e.downloadsInventory() }()
+	invWG.Wait()
+	rep.Inventories = invs
 	for i := range rep.Inventories {
 		if rep.Inventories[i].Items == nil {
 			rep.Inventories[i].Items = []model.InvItem{} // an empty area is [], never null: front ends expect a list
@@ -180,13 +199,13 @@ func Run(o Options) model.Report {
 	rep.Warnings = append(e.Warn, "This tool only recommends. Check every path and command yourself before you run it.")
 	rep.DurationSec = time.Since(start).Seconds()
 	if o.Events != nil {
-		o.Events(model.Event{Step: len(steps), Steps: len(steps), Title: "Done", Found: len(findings)})
+		reclaim := rep.Totals.Safe + rep.Totals.Review + rep.Totals.Risky
+		o.Events(model.Event{Step: len(steps), Steps: len(steps), Title: "Done", Found: len(findings), FoundBytes: reclaim})
 	}
 	return rep
 }
 
-// sanitize drops findings with control characters in a path and makes every text field one line,
-// so no generated script line can be broken out of its comment.
+// sanitize drops findings with control characters in a path and makes every text field one line.
 func sanitize(fs []model.Finding) ([]model.Finding, int) {
 	bad := func(s string) bool {
 		return strings.IndexFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0
@@ -221,8 +240,7 @@ func sanitize(fs []model.Finding) ([]model.Finding, int) {
 	return out, dropped
 }
 
-// totals adds sizes per safety level without double counting. Findings with shorter paths go first,
-// so a parent (a worktree) is counted and the child inside it (its node_modules) is skipped.
+// totals adds sizes per safety level without double counting nested paths.
 func totals(in []model.Finding) model.Totals {
 	fs := append([]model.Finding(nil), in...)
 	depth := func(f model.Finding) int {
@@ -314,9 +332,36 @@ func unexplained(v model.Volume, home int64, e *Env) int64 {
 	if v.Used == 0 {
 		return 0
 	}
+	roots := []string{"/Applications", "/Library", "/opt", "/usr/local", "/private/var", "/Users/Shared"}
+	usages := make([]fsx.Usage, len(roots))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, max(1, e.Opt.Jobs))
+	for i, p := range roots {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, p string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if p == "/Applications" {
+				// Reuse app bundle sizes already cached by apps() instead of walking /Applications twice.
+				if ents, err := os.ReadDir(p); err == nil {
+					var total fsx.Usage
+					for _, en := range ents {
+						u := e.measure(filepath.Join(p, en.Name()))
+						total.Bytes += u.Bytes
+						total.Denied += u.Denied
+					}
+					usages[i] = total
+					return
+				}
+			}
+			usages[i] = e.measure(p)
+		}(i, p)
+	}
+	wg.Wait()
 	sum := home
-	for _, p := range []string{"/Applications", "/Library", "/opt", "/usr/local", "/private/var", "/Users/Shared"} {
-		u := fsx.MeasureWithin(p, time.Minute)
+	for i, p := range roots {
+		u := usages[i]
 		sum += u.Bytes
 		e.fact("size "+p, fsx.Human(u.Bytes), denyNote(u))
 	}
@@ -340,7 +385,7 @@ func denyNote(u fsx.Usage) string {
 func parallel(jobs, n int, fn func(int) *model.Finding) []model.Finding {
 	res := make([]*model.Finding, n)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, jobs)
+	sem := make(chan struct{}, max(1, jobs))
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -363,7 +408,7 @@ func parallel(jobs, n int, fn func(int) *model.Finding) []model.Finding {
 func parallelMulti(jobs, n int, fn func(int) []model.Finding) []model.Finding {
 	res := make([][]model.Finding, n)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, jobs)
+	sem := make(chan struct{}, max(1, jobs))
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		sem <- struct{}{}

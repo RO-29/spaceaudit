@@ -14,21 +14,19 @@ import (
 	"github.com/RO-29/spaceaudit/internal/model"
 )
 
-// The inventory explains where space goes per browser, AI tool, language and Downloads category.
-// It never adds commands: findings carry the advice, the inventory carries the map.
-
-const invStall = time.Minute
+func usageBytes(u fsx.Usage) int64 {
+	if u.Freeable > 0 {
+		return u.Freeable
+	}
+	return u.Bytes
+}
 
 func (e *Env) part(name, path, explain string, s model.Safety) (model.Part, bool) {
-	u := fsx.MeasureWithin(path, invStall)
+	u := e.measure(path)
 	if !u.Exists {
 		return model.Part{}, false
 	}
-	b := u.Freeable
-	if b == 0 {
-		b = u.Bytes
-	}
-	return model.Part{Name: name, Path: path, Bytes: b, Explain: explain, Safety: s, Partial: u.TimedOut || u.Denied > 0}, true
+	return model.Part{Name: name, Path: path, Bytes: usageBytes(u), Explain: explain, Safety: s, Partial: u.TimedOut || u.Denied > 0}, true
 }
 
 func sumParts(ps []model.Part) int64 {
@@ -43,10 +41,29 @@ func sortParts(ps []model.Part) {
 	sort.Slice(ps, func(i, j int) bool { return ps[i].Bytes > ps[j].Bytes })
 }
 
+func topFromChildren(children map[string]fsx.Usage, n int) []string {
+	type kv struct {
+		name string
+		b    int64
+	}
+	all := make([]kv, 0, len(children))
+	for name, u := range children {
+		if b := usageBytes(u); b > 0 {
+			all = append(all, kv{name, b})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].b > all[j].b })
+	var out []string
+	for _, x := range all[:min(n, len(all))] {
+		out = append(out, fsx.Human(x.b)+"  "+x.name)
+	}
+	return out
+}
+
 // ---------- Browsers ----------
 
 type browser struct {
-	name, app, data, cache, kind string // kind: chromium, firefox, safari
+	name, app, data, cache, kind string
 	proc                         []string
 }
 
@@ -73,7 +90,6 @@ var browsers = []browser{
 	{"Orion", "Orion", "Library/Application Support/Orion", "Library/Caches/com.kagi.kagimacOS", "safari", []string{"Orion"}},
 }
 
-// chromiumParts explains each folder of a Chromium profile. Safety says what removing that part costs.
 var chromiumParts = []struct {
 	name, rel, explain string
 	safety             model.Safety
@@ -131,7 +147,7 @@ func (e *Env) browserInventory() model.Inventory {
 			b.kind = "firefox"
 		}
 		if seen[data] && b.kind == "firefox" {
-			continue // Firefox and its Developer Edition share one profile folder
+			continue
 		}
 		if appPath == "" && !fsx.Exists(data) {
 			continue
@@ -154,12 +170,12 @@ func (e *Env) browserInventory() model.Inventory {
 		}
 		it.Bytes += sumParts(it.Parts)
 		if appPath != "" {
-			if u := fsx.MeasureWithin(appPath, invStall); u.Exists {
+			if u := e.measure(appPath); u.Exists {
 				it.AppBytes = u.Bytes
 			}
 		}
 		if !it.Installed && it.Bytes < 1<<20 {
-			continue // an empty data folder of a browser that is not installed
+			continue
 		}
 		if !it.Installed && it.Bytes > 0 {
 			it.Notes = append(it.Notes, "The app is not installed, but its data is still here. If you do not use it again, its whole data folder is leftover.")
@@ -174,7 +190,6 @@ func (e *Env) browserInventory() model.Inventory {
 	return inv
 }
 
-// chromiumProfiles reads profile folders and their display names from Local State.
 func chromiumProfiles(data string) [][2]string {
 	names := map[string]string{}
 	if b, err := os.ReadFile(filepath.Join(data, "Local State")); err == nil {
@@ -219,18 +234,27 @@ func (e *Env) chromium(it *model.InvItem, b browser) {
 		if p, ok := e.part("Code cache (Caches)", filepath.Join(cache, pr[0], "Code Cache"), "Compiled JavaScript of sites. Rebuilt on the next visit.", model.Safe); ok {
 			g.Parts = append(g.Parts, p)
 		}
+		// Walk each profile directory once to gather all parts and "Other profile data".
+		profU, children := e.measureWithChildren(dir)
 		var known int64
 		for _, cp := range chromiumParts {
-			if p, ok := e.part(cp.name, filepath.Join(dir, cp.rel), cp.explain, cp.safety); ok && p.Bytes > 0 {
-				if cp.rel == "Extensions" {
-					p.Top = extensionNames(filepath.Join(dir, "Extensions"), 6)
-				}
-				g.Parts = append(g.Parts, p)
-				known += p.Bytes
+			cu, ok := children[cp.rel]
+			if !ok {
+				continue
 			}
+			cb := usageBytes(cu)
+			if cb <= 0 {
+				continue
+			}
+			p := model.Part{Name: cp.name, Path: filepath.Join(dir, cp.rel), Bytes: cb, Explain: cp.explain, Safety: cp.safety, Partial: cu.TimedOut || cu.Denied > 0}
+			if cp.rel == "Extensions" {
+				p.Top = e.extensionNames(filepath.Join(dir, "Extensions"), 6)
+			}
+			g.Parts = append(g.Parts, p)
+			known += cb
 		}
-		if u := fsx.MeasureWithin(dir, invStall); u.Exists && u.Bytes > known {
-			g.Parts = append(g.Parts, model.Part{Name: "Other profile data", Path: dir, Bytes: u.Bytes - known, Explain: "Settings, bookmarks, permissions and smaller databases.", Safety: model.Keep})
+		if profU.Exists && usageBytes(profU) > known {
+			g.Parts = append(g.Parts, model.Part{Name: "Other profile data", Path: dir, Bytes: usageBytes(profU) - known, Explain: "Settings, bookmarks, permissions and smaller databases.", Safety: model.Keep})
 		}
 		sortParts(g.Parts)
 		g.Bytes = sumParts(g.Parts)
@@ -269,6 +293,7 @@ func (e *Env) firefox(it *model.InvItem, b browser) {
 		if p, ok := e.part("HTTP cache", filepath.Join(e.Home, b.cache, "Profiles", id, "cache2"), "Downloaded pages and images. Rebuilt on the next visit.", model.Safe); ok {
 			g.Parts = append(g.Parts, p)
 		}
+		profU, children := e.measureWithChildren(dir)
 		var known int64
 		for _, fp := range []struct {
 			name, rel, explain string
@@ -283,13 +308,19 @@ func (e *Env) firefox(it *model.InvItem, b browser) {
 			{"Telemetry", "datareporting", "Usage reports waiting to be sent.", model.Safe},
 			{"Startup cache", "startupCache", "Rebuilt at start.", model.Safe},
 		} {
-			if p, ok := e.part(fp.name, filepath.Join(dir, fp.rel), fp.explain, fp.s); ok && p.Bytes > 0 {
-				g.Parts = append(g.Parts, p)
-				known += p.Bytes
+			cu, ok := children[fp.rel]
+			if !ok {
+				continue
 			}
+			cb := usageBytes(cu)
+			if cb <= 0 {
+				continue
+			}
+			g.Parts = append(g.Parts, model.Part{Name: fp.name, Path: filepath.Join(dir, fp.rel), Bytes: cb, Explain: fp.explain, Safety: fp.s, Partial: cu.TimedOut || cu.Denied > 0})
+			known += cb
 		}
-		if u := fsx.MeasureWithin(dir, invStall); u.Exists && u.Bytes > known {
-			g.Parts = append(g.Parts, model.Part{Name: "Other profile data", Path: dir, Bytes: u.Bytes - known, Explain: "Passwords (logins.json, key4.db), cookies, settings.", Safety: model.Keep})
+		if profU.Exists && usageBytes(profU) > known {
+			g.Parts = append(g.Parts, model.Part{Name: "Other profile data", Path: dir, Bytes: usageBytes(profU) - known, Explain: "Passwords (logins.json, key4.db), cookies, settings.", Safety: model.Keep})
 		}
 		sortParts(g.Parts)
 		g.Bytes = sumParts(g.Parts)
@@ -319,9 +350,9 @@ func (e *Env) webkit(it *model.InvItem, b browser) {
 // ---------- AI tools ----------
 
 type aiTool struct {
-	name, kind string // kind: CLI agent, desktop app, editor, local models
+	name, kind string
 	roots      []string
-	explain    map[string]string // sub-folder -> what it holds
+	explain    map[string]string
 	proc       []string
 }
 
@@ -372,7 +403,6 @@ var aiTools = []aiTool{
 	{"Hugging Face cache", "local models", []string{".cache/huggingface"}, map[string]string{"hub": "review|Model and dataset downloads. Large to download again.", "xet": "safe|Xet transfer cache."}, nil},
 }
 
-// editorAgents are AI extensions inside VS Code-family editors, by globalStorage folder.
 var editorAgents = map[string]string{
 	"saoudrizwan.claude-dev": "Cline", "rooveterinaryinc.roo-cline": "Roo Code", "kilocode.kilo-code": "Kilo Code", "anthropic.claude-code": "Claude Code extension",
 	"github.copilot": "GitHub Copilot", "github.copilot-chat": "GitHub Copilot Chat", "continue.continue": "Continue", "codeium.codeium": "Codeium",
@@ -411,9 +441,16 @@ func (e *Env) aiInventory() model.Inventory {
 					lvl, text, _ := strings.Cut(v, "|")
 					s, ex = model.Safety(lvl), text
 				}
-				if part, ok := e.part(e.Pretty(p), p, ex, s); ok && part.Bytes > 0 {
-					if part.Bytes >= 100<<20 {
-						part.Top = e.largestChildren(p, 5)
+				// Walk each AI tool folder once and derive Top children from the same pass.
+				u, children := e.measureWithChildren(p)
+				if !u.Exists {
+					continue
+				}
+				b := usageBytes(u)
+				if b > 0 {
+					part := model.Part{Name: e.Pretty(p), Path: p, Bytes: b, Explain: ex, Safety: s, Partial: u.TimedOut || u.Denied > 0}
+					if b >= 100<<20 {
+						part.Top = topFromChildren(children, 5)
 					}
 					parts = append(parts, part)
 				}
@@ -430,7 +467,7 @@ func (e *Env) aiInventory() model.Inventory {
 		inUse := false
 		for _, r := range t.roots {
 			if len(e.UsersOf(filepath.Join(e.Home, r))) > 0 {
-				inUse = true // a process holds a file open here, even when its name is a version number
+				inUse = true
 			}
 		}
 		if inUse || (len(t.proc) > 0 && e.AppRunning(t.proc...) != "") {
@@ -518,7 +555,7 @@ var languages = []struct {
 	}, []string{"vendor"}},
 	{"PHP", "Composer cache.", []langStore{{"Composer", ".composer/cache", "Composer downloads.", model.Safe}, {"Composer (Caches)", "Library/Caches/composer", "Composer downloads.", model.Safe}}, nil},
 	{"Dart / Flutter", "Pub cache and SDKs.", []langStore{
-		{"Pub cache", ".pub-cache", "Packages and global tools.", model.Review}, {"Flutter SDK", "flutter", "The Flutter SDK.", model.Keep}, {"Flutter SDK", "development/flutter", "The Flutter SDK.", model.Keep},
+		{"Pub cache", ".pub-cache", "Packages and global tools.", model.Review}, {"Flutter SDK", "flutter", "The Flutter SDK.", model.Keep}, {"Flutter SDK (development)", "development/flutter", "The Flutter SDK.", model.Keep},
 	}, []string{".dart_tool", "build"}},
 	{".NET", "NuGet packages and SDKs.", []langStore{{"NuGet packages", ".nuget/packages", "Downloaded packages. dotnet nuget locals all --clear.", model.Safe}, {".NET SDKs", ".dotnet", "SDKs and tools.", model.Review}}, nil},
 	{"Haskell", "GHC versions and build caches.", []langStore{{"ghcup", ".ghcup", "GHC, cabal and stack installs.", model.Review}, {"Stack", ".stack", "Stack snapshots and GHCs.", model.Review}, {"Cabal", ".cabal", "Cabal store.", model.Review}}, nil},
@@ -556,11 +593,7 @@ func (e *Env) languageInventory(cands []candidate) model.Inventory {
 			if u.Bytes == 0 {
 				continue
 			}
-			b := u.Freeable
-			if b == 0 {
-				b = u.Bytes
-			}
-			byKind[c.kind] = append(byKind[c.kind], proj{c.path, b})
+			byKind[c.kind] = append(byKind[c.kind], proj{c.path, usageBytes(u)})
 		}
 		for kind, ps := range byKind {
 			sort.Slice(ps, func(i, j int) bool { return ps[i].bytes > ps[j].bytes })
@@ -621,7 +654,7 @@ func (e *Env) downloadsInventory() model.Inventory {
 		bytes int64
 		mod   time.Time
 	}
-	groups := make([][]entry, len(downloadKinds)+2) // + folders, other
+	groups := make([][]entry, len(downloadKinds)+2)
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return inv
@@ -635,40 +668,28 @@ func (e *Env) downloadsInventory() model.Inventory {
 		if err != nil {
 			continue
 		}
-		idx := len(downloadKinds) + 1 // other
-		var b int64
+		idx := len(downloadKinds) + 1
 		if en.IsDir() {
 			idx = len(downloadKinds)
-			isBundle := false
 			for _, ext := range bundleExt {
 				if strings.HasSuffix(en.Name(), ext) {
-					isBundle = true
+					idx = 0
+					break
 				}
 			}
-			if isBundle {
-				idx = 0
-			}
-			b = fsx.MeasureWithin(p, invStall).Bytes
-		} else {
-			if i, ok := extKind[strings.ToLower(filepath.Ext(en.Name()))]; ok {
-				idx = i
-			}
-			b = fsx.Measure(p).Bytes
+		} else if i, ok := extKind[strings.ToLower(filepath.Ext(en.Name()))]; ok {
+			idx = i
 		}
+		b := e.measure(p).Bytes
 		groups[idx] = append(groups[idx], entry{p, b, info.ModTime()})
 	}
-	names := append([]string{}, func() []string {
-		var n []string
-		for _, k := range downloadKinds {
-			n = append(n, k.name)
-		}
-		return n
-	}()...)
-	names = append(names, "Folders", "Other files")
-	explains := []string{}
+	names := make([]string, 0, len(downloadKinds)+2)
+	explains := make([]string, 0, len(downloadKinds)+2)
 	for _, k := range downloadKinds {
+		names = append(names, k.name)
 		explains = append(explains, k.explain)
 	}
+	names = append(names, "Folders", "Other files")
 	explains = append(explains, "Folders that you saved or extracted here.", "Files of other types.")
 	for i, g := range groups {
 		if len(g) == 0 {
@@ -713,37 +734,8 @@ func (e *Env) downloadsInventory() model.Inventory {
 	return inv
 }
 
-// largestChildren lists the biggest entries directly inside dir, for parts that need more detail.
-func (e *Env) largestChildren(dir string, n int) []string {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	type kv struct {
-		name string
-		b    int64
-	}
-	var all []kv
-	for _, en := range ents {
-		u := fsx.MeasureWithin(filepath.Join(dir, en.Name()), invStall)
-		b := u.Freeable
-		if b == 0 {
-			b = u.Bytes
-		}
-		all = append(all, kv{en.Name(), b})
-	}
-	sort.Slice(all, func(i, j int) bool { return all[i].b > all[j].b })
-	var out []string
-	for _, x := range all[:min(n, len(all))] {
-		if x.b > 0 {
-			out = append(out, fsx.Human(x.b)+"  "+x.name)
-		}
-	}
-	return out
-}
-
-// extensionNames lists the largest Chromium extensions with the name from their manifest.
-func extensionNames(dir string, n int) []string {
+func (e *Env) extensionNames(dir string, n int) []string {
+	_, children := e.measureWithChildren(dir)
 	ents, _ := os.ReadDir(dir)
 	type ext struct {
 		name string
@@ -781,7 +773,7 @@ func extensionNames(dir string, n int) []string {
 				}
 			}
 		}
-		all = append(all, ext{name, fsx.Measure(p).Bytes})
+		all = append(all, ext{name, usageBytes(children[en.Name()])})
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].b > all[j].b })
 	var out []string

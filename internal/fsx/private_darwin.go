@@ -32,3 +32,26 @@ func PrivateSize(path string) (int64, bool) {
 	}
 	return int64(binary.LittleEndian.Uint64(buf[4:12])), true
 }
+
+// SetLowPriority lowers CPU priority so background scans stay out of the user's way.
+func SetLowPriority() {
+	_ = unix.Setpriority(unix.PRIO_PROCESS, 0, 10)
+}
+
+// SetNoCache asks macOS not to cache reads from fd, so hashing large files does not evict hot RAM.
+func SetNoCache(fd uintptr) {
+	_, _ = unix.FcntlInt(fd, unix.F_NOCACHE, 1)
+}
+
+// StatFS reads volume totals directly without spawning df.
+func StatFS(path string) (total, used, available int64, ok bool) {
+	var st unix.Statfs_t
+	if unix.Statfs(path, &st) != nil || st.Bsize <= 0 || st.Blocks == 0 {
+		return 0, 0, 0, false
+	}
+	bs := int64(st.Bsize)
+	total = int64(st.Blocks) * bs
+	available = int64(st.Bavail) * bs
+	used = int64(st.Blocks-st.Bfree) * bs
+	return total, used, available, true
+}

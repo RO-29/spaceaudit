@@ -12,25 +12,31 @@ import (
 	"github.com/RO-29/spaceaudit/internal/model"
 )
 
-// Recheck measures again only the paths of an earlier report, so you can see what a cleanup changed.
-// Items are measured in parallel; progress gets (done, total, title, freed so far) after each one.
+// Recheck measures again only the paths of an earlier report using default worker count.
 func Recheck(base model.Report, ids map[string]bool, progress func(done, total int, title string, freed int64)) model.RecheckReport {
+	return RecheckWithJobs(base, ids, 4, progress)
+}
+
+// RecheckWithJobs measures earlier findings in parallel with up to jobs workers.
+func RecheckWithJobs(base model.Report, ids map[string]bool, jobs int, progress func(done, total int, title string, freed int64)) model.RecheckReport {
+	if jobs <= 0 {
+		jobs = 4
+	}
 	out := model.RecheckReport{Tool: "spaceaudit", Version: Version, CheckedAt: time.Now(), BaseScanAt: base.GeneratedAt, Home: base.Home,
 		VolumeBefore: base.Volume, VolumeNow: volume(base.Home)}
 	fsx.Home = base.Home
-	fsx.NoPrompt = !fsx.FullDiskAccess() // the same rule as a scan: never cause a privacy prompt
+	fsx.NoPrompt = !fsx.FullDiskAccess()
 	var todo []model.Finding
 	for _, f := range base.Findings {
 		if len(ids) == 0 || ids[f.ID] {
 			todo = append(todo, f)
 		}
 	}
-	// The largest items take longest, so they start first; the total time is then close to the slowest one.
 	sort.SliceStable(todo, func(i, j int) bool { return todo[i].Bytes > todo[j].Bytes })
 	items := make([]model.RecheckItem, len(todo))
 	var mu sync.Mutex
 	running := map[int]string{}
-	now := func() string { // the items still being measured, so a slow one is visible
+	now := func() string {
 		var t []string
 		for _, v := range running {
 			t = append(t, v)
@@ -44,7 +50,7 @@ func Recheck(base model.Report, ids map[string]bool, progress func(done, total i
 	done := 0
 	var freed int64
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, jobs)
 	for i := range todo {
 		wg.Add(1)
 		sem <- struct{}{}
@@ -77,6 +83,7 @@ func Recheck(base model.Report, ids map[string]bool, progress func(done, total i
 		}(i)
 	}
 	wg.Wait()
+	out.VolumeNow = volume(base.Home)
 	out.Items, out.Freed = items, freed
 	return out
 }
@@ -107,10 +114,9 @@ func checkItem(f model.Finding) model.RecheckItem {
 		}
 		return it
 	}
-	// Compare the same measure as the scan: allocated bytes, with the same age filter.
 	before := f.Allocated
 	if before == 0 {
-		before = f.Bytes // a report from before v0.4 stored only this
+		before = f.Bytes
 	}
 	it.Before = before
 	gone := 0
@@ -118,7 +124,7 @@ func checkItem(f model.Finding) model.RecheckItem {
 	stalled := false
 	for _, p := range f.Paths {
 		if fsx.Blocked(p) != "" {
-			stalled = true // not readable without a prompt now
+			stalled = true
 			continue
 		}
 		if _, err := os.Lstat(p); err != nil {

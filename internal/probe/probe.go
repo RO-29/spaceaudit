@@ -2,6 +2,7 @@
 package probe
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"time"
 )
 
-// allowed maps a binary to the argument prefixes it may run with. Anything else is refused.
 var allowed = map[string][][]string{
 	"ps":           {{"-axo"}},
 	"lsof":         {{"-nP", "-u"}, {"-nP", "+L1"}},
@@ -36,7 +36,6 @@ var allowed = map[string][][]string{
 	"open":         {{"-R"}},
 }
 
-// gitAllowed lists the git subcommands allowed after "-C <dir>".
 var gitAllowed = [][]string{
 	{"rev-parse"}, {"check-ignore"}, {"ls-files"}, {"log"}, {"status", "--porcelain"},
 	{"rev-list", "--count"}, {"branch", "-r", "--contains"}, {"worktree", "list"},
@@ -129,4 +128,41 @@ func RunInput(timeout time.Duration, stdin []byte, name string, args ...string) 
 		return out.String(), fmt.Errorf("probe: %s: %v: %s", name, err, strings.TrimSpace(errb.String()))
 	}
 	return out.String(), nil
+}
+
+// Stream runs an allowlisted command and feeds stdout line by line to keep peak RAM low.
+func Stream(timeout time.Duration, onLine func(string), name string, args ...string) error {
+	if !Allowed(name, args) {
+		return fmt.Errorf("%w: %s %s", ErrRefused, name, strings.Join(args, " "))
+	}
+	bin, ok := Look(name)
+	if !ok {
+		return fmt.Errorf("probe: %s is not installed", name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	var errb bytes.Buffer
+	cmd.Stderr = &errb
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(pipe)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		onLine(sc.Text())
+	}
+	waitErr := cmd.Wait()
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("probe: %s timed out after %s", name, timeout)
+	}
+	if waitErr != nil {
+		return fmt.Errorf("probe: %s: %v: %s", name, waitErr, strings.TrimSpace(errb.String()))
+	}
+	return sc.Err()
 }

@@ -2,12 +2,14 @@
 package state
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/RO-29/spaceaudit/internal/model"
 )
@@ -21,11 +23,36 @@ func Dir() string {
 // LastPath is where the most recent full report is kept.
 func LastPath() string { return filepath.Join(Dir(), "last-scan.json") }
 
+// HistoryPath holds one line per full scan.
+func HistoryPath() string { return filepath.Join(Dir(), "history.jsonl") }
+
+// lock coordinates concurrent readers and writers in Dir without needing file rename or remove.
+func lock(exclusive bool) func() {
+	if err := os.MkdirAll(Dir(), 0o700); err != nil {
+		return func() {}
+	}
+	f, err := os.OpenFile(filepath.Join(Dir(), ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return func() {}
+	}
+	how := unix.LOCK_SH
+	if exclusive {
+		how = unix.LOCK_EX
+	}
+	if unix.Flock(int(f.Fd()), how) != nil {
+		f.Close()
+		return func() {}
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+	}
+}
+
 // Save stores r as the last scan.
 func Save(r model.Report) error {
-	if err := os.MkdirAll(Dir(), 0o700); err != nil {
-		return err
-	}
+	unlock := lock(true)
+	defer unlock()
 	f, err := os.Create(LastPath())
 	if err != nil {
 		return err
@@ -34,18 +61,14 @@ func Save(r model.Report) error {
 	return json.NewEncoder(f).Encode(r)
 }
 
-// HistoryPath holds one line per full scan.
-func HistoryPath() string { return filepath.Join(Dir(), "history.jsonl") }
-
 // AppendHistory adds r to the history and returns its run number.
 func AppendHistory(r model.Report) (int, error) {
-	prev := LoadHistory(0)
+	unlock := lock(true)
+	defer unlock()
+	prev := loadHistoryUnlocked(0)
 	run := 1
 	if len(prev) > 0 {
 		run = prev[len(prev)-1].Run + 1
-	}
-	if err := os.MkdirAll(Dir(), 0o700); err != nil {
-		return run, err
 	}
 	f, err := os.OpenFile(HistoryPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -61,14 +84,23 @@ func AppendHistory(r model.Report) (int, error) {
 
 // LoadHistory returns the last n points (all when n is 0), oldest first.
 func LoadHistory(n int) []model.HistoryPoint {
-	b, err := os.ReadFile(HistoryPath())
+	unlock := lock(false)
+	defer unlock()
+	return loadHistoryUnlocked(n)
+}
+
+func loadHistoryUnlocked(n int) []model.HistoryPoint {
+	f, err := os.Open(HistoryPath())
 	if err != nil {
 		return nil
 	}
+	defer f.Close()
 	var out []model.HistoryPoint
-	for _, line := range strings.Split(string(b), "\n") {
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 16*1024), 1024*1024)
+	for sc.Scan() {
 		var p model.HistoryPoint
-		if json.Unmarshal([]byte(line), &p) == nil && p.Run > 0 {
+		if json.Unmarshal(sc.Bytes(), &p) == nil && p.Run > 0 {
 			out = append(out, p)
 		}
 	}
@@ -82,6 +114,10 @@ var htmlData = regexp.MustCompile(`(?s)<script id="data" type="application/json"
 
 // Load reads a report from a JSON file or from a spaceaudit HTML report.
 func Load(path string) (model.Report, error) {
+	if path == LastPath() {
+		unlock := lock(false)
+		defer unlock()
+	}
 	var r model.Report
 	b, err := os.ReadFile(path)
 	if err != nil {

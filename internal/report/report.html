@@ -197,7 +197,7 @@ const home=R.home||'';const pretty=p=>p&&home&&p.startsWith(home+'/')?'~/'+p.sli
 const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const ago=t=>{if(!t)return'';const d=(Date.now()-new Date(t))/864e5;return d<1?'today':d<2?'yesterday':Math.round(d)+' days ago'};
 
-$('#sub').innerHTML=(R.run?`<b>Version ${R.run}</b> · `:'')+esc(`${R.host} · macOS ${R.macos} · updated ${new Date(R.generatedAt).toLocaleString()} · scan took ${Math.round(R.durationSec)}s · spaceaudit ${R.version}`)+(R.every?esc(` · updates every ${R.every}, next about ${new Date(new Date(R.generatedAt).getTime()+({'6h':6,'12h':12,'24h':24,'1h':1}[R.every]||6)*36e5).toLocaleString()}`):'');
+$('#sub').innerHTML=(R.run?`<b>Version ${R.run}</b> · `:'')+esc(`${R.host} · macOS ${R.macos} · updated ${new Date(R.generatedAt).toLocaleString()} · scan took ${Math.round(R.durationSec)}s · spaceaudit ${R.version}`)+(R.every?esc(` · updates every ${R.every}, next about ${new Date(new Date(R.generatedAt).getTime()+(parseInt(R.every,10)||6)*36e5).toLocaleString()}`):'');
 
 // History: one point per full scan, so the trend of free space and of what can be freed is visible.
 (function(){const h=(R.history||[]).filter(p=>p.total>0);if(h.length<1)return;$('#histcard').style.display='';
@@ -255,7 +255,7 @@ function tree(){
 tree();addEventListener('resize',()=>tree());
 
 // Category totals for everything that is not "keep".
-const cats={};for(const f of R.findings){if(f.safety==='keep')continue;cats[f.category]=(cats[f.category]||0)+f.bytes}
+const cats={};const seenCats=[];for(const f of [...R.findings].filter(x=>x.safety!=='keep').sort((a,b)=>Math.min(...(a.paths.length?a.paths.map(x=>x.length):[9e9]))-Math.min(...(b.paths.length?b.paths.map(x=>x.length):[9e9])))){if(f.paths&&f.paths.length&&f.paths.every(p=>seenCats.some(s=>p===s||p.startsWith(s+'/'))))continue;(f.paths||[]).forEach(p=>seenCats.push(p));cats[f.category]=(cats[f.category]||0)+f.bytes}
 const cmax=Math.max(1,...Object.values(cats));
 $('#cats').innerHTML=Object.entries(cats).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<div class="row"><span>${esc(k)}</span><b>${H(v)}</b><div class="mini"><span style="width:${100*v/cmax}%"></span></div></div>`).join('')||'<div class="empty">Nothing found.</div>';
 
@@ -290,7 +290,7 @@ function list(){
         ${ul('Notes',f.notes)}
       </div></details>`}).join('')||'<div class="empty">No finding matches.</div>';
   document.querySelectorAll('.pick').forEach(c=>{c.onclick=e=>e.stopPropagation();c.onchange=()=>{c.checked?picked.add(c.dataset.id):picked.delete(c.dataset.id);plan()}});
-  document.querySelectorAll('.cp').forEach(b=>b.onclick=e=>{e.preventDefault();const t=b.parentNode.firstChild.textContent;navigator.clipboard.writeText(t).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1200)})});
+  document.querySelectorAll('.cp').forEach(b=>b.onclick=e=>{e.preventDefault();const t=[...b.parentNode.childNodes].filter(n=>n!==b).map(n=>n.textContent).join('');navigator.clipboard.writeText(t).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1200)})});
 }
 // The plan: verify lines are live, cleanup commands stay commented until the user chooses.
 const picked=new Set();const byId=Object.fromEntries(R.findings.map(f=>[f.id,f]));
@@ -303,7 +303,7 @@ function planText(){const fs=[...picked].map(i=>byId[i]);let s=`#!/bin/sh\n# spa
 const flash=(b,t)=>{const o=b.textContent;b.textContent=t;setTimeout(()=>b.textContent=o,1300)};
 $('#cpverify').onclick=e=>navigator.clipboard.writeText([...picked].flatMap(i=>byId[i].verify).join('\n')).then(()=>flash(e.target,'Copied'));
 $('#cpcmds').onclick=e=>navigator.clipboard.writeText([...picked].flatMap(i=>byId[i].commands).join('\n')).then(()=>flash(e.target,'Copied: read before you paste'));
-$('#dlplan').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([planText()],{type:'text/x-sh'}));a.download='spaceaudit-plan.sh';a.click()};
+$('#dlplan').onclick=()=>{const u=URL.createObjectURL(new Blob([planText()],{type:'text/x-sh'}));const a=document.createElement('a');a.href=u;a.download='spaceaudit-plan.sh';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};
 $('#clearplan').onclick=()=>{picked.clear();plan();list()};
 $('#pickvis').onclick=()=>{document.querySelectorAll('.pick:not(:disabled)').forEach(c=>{const f=byId[c.dataset.id];if(f.safety==='safe'&&!f.blockers.length)picked.add(f.id)});plan();list()};
 

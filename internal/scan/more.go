@@ -29,7 +29,7 @@ func (e *Env) nodeVersions() []model.Finding {
 	}
 	current := ""
 	if nb := os.Getenv("NVM_BIN"); nb != "" {
-		current = filepath.Base(filepath.Dir(nb)) // the version that this shell uses
+		current = filepath.Base(filepath.Dir(nb))
 	}
 	var out []model.Finding
 	for _, m := range mgrs {
@@ -45,11 +45,10 @@ func (e *Env) nodeVersions() []model.Finding {
 			} else if b, err := os.ReadFile(p); err == nil {
 				def = strings.TrimSpace(string(b))
 			}
-			// An alias such as lts/iron or node points to another alias file.
 			for i := 0; i < 3 && def != "" && !strings.ContainsAny(def[:1], "0123456789v"); i++ {
 				b, err := os.ReadFile(filepath.Join(filepath.Dir(p), def))
 				if err != nil {
-					def = "" // unknown default: report nothing rather than a wrong version
+					def = ""
 					break
 				}
 				def = strings.TrimSpace(string(b))
@@ -63,7 +62,7 @@ func (e *Env) nodeVersions() []model.Finding {
 			if v == current || v == def || "v"+def == v || (def != "" && strings.HasPrefix(v, "v"+strings.TrimPrefix(def, "v")+".")) {
 				continue
 			}
-			u := fsx.Measure(d)
+			u := e.measure(d)
 			if u.Bytes < e.Opt.MinBytes {
 				continue
 			}
@@ -77,7 +76,7 @@ func (e *Env) nodeVersions() []model.Finding {
 			}
 			cmd := m.uninstall + " " + v
 			if m.uninstall == "" {
-				cmd, _ = e.del(delAuto, d, false) // volta has no command to remove one Node version
+				cmd, _ = e.del(delAuto, d, false)
 			}
 			f := model.Finding{
 				ID: id("node", d), Rule: "node-version", Category: catDev, Title: m.name + " Node.js " + v, Paths: []string{d},
@@ -97,18 +96,11 @@ func (e *Env) nodeVersions() []model.Finding {
 	return out
 }
 
-func orNone(s string) string {
-	if s == "" {
-		return "none"
-	}
-	return s
-}
-
 // sandboxWebCaches covers Chromium caches inside sandboxed app containers, such as new Teams.
 func (e *Env) sandboxWebCaches(claimed []string) []model.Finding {
 	conts := fsx.Glob(filepath.Join(e.Home, "Library/Containers/*/Data/Library"), e.Home)
-	var out []model.Finding
-	for _, lib := range conts {
+	return parallel(e.Opt.Jobs, len(conts), func(i int) *model.Finding {
+		lib := conts[i]
 		var paths []string
 		walkDepth(lib, 6, func(p, name string) bool {
 			if s, ok := webCacheNames[name]; ok && s == model.Safe && !isClaimed(p, claimed) {
@@ -118,11 +110,11 @@ func (e *Env) sandboxWebCaches(claimed []string) []model.Finding {
 			return false
 		})
 		if len(paths) == 0 {
-			continue
+			return nil
 		}
-		u := measureAll(paths)
+		u := e.measureAll(paths)
 		if u.Bytes < e.Opt.MinBytes {
-			continue
+			return nil
 		}
 		app := filepath.Base(filepath.Dir(filepath.Dir(lib)))
 		r := Rule{ID: "sandbox-web-cache", Category: catBrowser, Title: app + " web caches", Safety: model.Safe,
@@ -131,12 +123,11 @@ func (e *Env) sandboxWebCaches(claimed []string) []model.Finding {
 			Verify:  []string{"du -sh {p}"}, Commands: []string{"{rm}"}, Restore: "The app rebuilds the cache."}
 		f := e.build(r, paths, u)
 		e.blockApp(&f, filepath.Dir(filepath.Dir(lib)))
-		out = append(out, f)
-	}
-	return out
+		return &f
+	})
 }
 
-// duplicates finds identical large files. It compares size, then a partial hash, then a full hash.
+// duplicates finds identical large files using size, 64KB head+tail hash, then full SHA-256 with F_NOCACHE.
 func (e *Env) duplicates(files []large) []model.Finding {
 	bySize := map[int64][]large{}
 	repoOf := map[string]bool{}
@@ -146,6 +137,8 @@ func (e *Env) duplicates(files []large) []model.Finding {
 		}
 		bySize[f.apparent] = append(bySize[f.apparent], f)
 	}
+	edgeBuf := make([]byte, 64*1024)
+	fullBuf := make([]byte, 256*1024)
 	var groups [][]large
 	for size, fs := range bySize {
 		if len(fs) < 2 || size == 0 {
@@ -153,7 +146,7 @@ func (e *Env) duplicates(files []large) []model.Finding {
 		}
 		byPart := map[string][]large{}
 		for _, f := range fs {
-			if h := hashFile(f.path, 1<<20); h != "" {
+			if h := hashEdges(f.path, size, edgeBuf); h != "" {
 				byPart[h] = append(byPart[h], f)
 			}
 		}
@@ -163,7 +156,7 @@ func (e *Env) duplicates(files []large) []model.Finding {
 			}
 			byFull := map[string][]large{}
 			for _, f := range same {
-				if h := hashFile(f.path, -1); h != "" {
+				if h := hashFull(f.path, fullBuf); h != "" {
 					byFull[h] = append(byFull[h], f)
 				}
 			}
@@ -177,6 +170,7 @@ func (e *Env) duplicates(files []large) []model.Finding {
 	sort.Slice(groups, func(i, j int) bool {
 		return groups[i][0].bytes*int64(len(groups[i])) > groups[j][0].bytes*int64(len(groups[j]))
 	})
+	minFree := max(int64(1<<20), e.Opt.MinBytes)
 	var out []model.Finding
 	for _, g := range groups {
 		sort.Slice(g, func(i, j int) bool { return g[i].mod.Before(g[j].mod) })
@@ -184,16 +178,27 @@ func (e *Env) duplicates(files []large) []model.Finding {
 		for _, f := range g {
 			paths = append(paths, f.path)
 		}
+		// Deduplicate hard-linked copies against the kept copy so extra reflects space actually freed.
+		seenIno := map[uint64]bool{}
+		if ino, ok := inodeOf(g[0].path); ok {
+			seenIno[ino] = true
+		}
 		var extra int64
 		for _, f := range g[1:] {
+			if ino, ok := inodeOf(f.path); ok {
+				if seenIno[ino] {
+					continue
+				}
+				seenIno[ino] = true
+			}
 			if priv, ok := fsx.PrivateSize(f.path); ok {
-				extra += priv // a clone of the kept copy frees almost nothing
+				extra += priv
 			} else {
 				extra += f.bytes
 			}
 		}
-		if extra < 1<<20 {
-			continue // they are APFS clones: deleting copies frees nothing
+		if extra < minFree {
+			continue
 		}
 		var cmds []string
 		for _, p := range paths[1:] {
@@ -208,7 +213,7 @@ func (e *Env) duplicates(files []large) []model.Finding {
 			ID: id("dup", strings.Join(paths, "|")), Rule: "duplicate-files", Category: catUser,
 			Title: strconv.Itoa(len(g)) + " identical copies of " + filepath.Base(paths[0]), Paths: paths,
 			Bytes: extra, Files: int64(len(g) - 1), Safety: model.Review, Confidence: "high", Modified: g[len(g)-1].mod,
-			Reasons:  []string{"These files have the same size and the same SHA-256 hash, so their content is identical.", "The size shown is what deleting the extra copies frees, from APFS. Copies that are clones count as zero."},
+			Reasons:  []string{"These files have the same size and the same SHA-256 hash, so their content is identical.", "The size shown is what deleting the extra copies frees, from APFS. Copies that are clones or hard links count as zero."},
 			Risks:    []string{"An app or a document can expect a file at one of these paths. Keep the copy that you use."},
 			Verify:   []string{"shasum -a 256 " + strings.Join(quoted, " ")},
 			Commands: cmds,
@@ -221,8 +226,6 @@ func (e *Env) duplicates(files []large) []model.Finding {
 	return out
 }
 
-// userOwned is true for your own files. Copies inside git trees, hidden tool folders, ~/Library
-// and app bundles belong to a repo or an app, and deleting one of them breaks it.
 func (e *Env) userOwned(p string, repoOf map[string]bool) bool {
 	rel, ok := strings.CutPrefix(p, e.Home+"/")
 	if !ok || strings.HasPrefix(rel, "Library/") {
@@ -242,34 +245,65 @@ func (e *Env) userOwned(p string, repoOf map[string]bool) bool {
 	return !inRepo
 }
 
-func hashFile(p string, limit int64) string {
+func hashEdges(p string, size int64, buf []byte) string {
 	f, err := os.Open(p)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
+	fsx.SetNoCache(f.Fd())
 	h := sha256.New()
-	var r io.Reader = f
-	if limit > 0 {
-		r = io.LimitReader(f, limit)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return ""
 	}
-	if _, err := io.Copy(h, r); err != nil {
+	h.Write(buf[:n])
+	if size > int64(len(buf)) {
+		off := size - int64(len(buf))
+		if off < int64(n) {
+			off = int64(n)
+		}
+		m, err := f.ReadAt(buf, off)
+		if err != nil && err != io.EOF {
+			return ""
+		}
+		h.Write(buf[:m])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashFull(p string, buf []byte) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	fsx.SetNoCache(f.Fd())
+	h := sha256.New()
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// sameInode drops groups that are hard links to one file, because they use the space once.
+func inodeOf(p string) (uint64, bool) {
+	var st syscall.Stat_t
+	if syscall.Stat(p, &st) != nil {
+		return 0, false
+	}
+	return st.Ino, true
+}
+
 func sameInode(g []large) bool {
 	var first uint64
 	for i, f := range g {
-		var st syscall.Stat_t
-		if syscall.Stat(f.path, &st) != nil {
+		ino, ok := inodeOf(f.path)
+		if !ok {
 			return false
 		}
 		if i == 0 {
-			first = st.Ino
-		} else if st.Ino != first {
+			first = ino
+		} else if ino != first {
 			return false
 		}
 	}
@@ -283,41 +317,34 @@ func (e *Env) simRuntimes() []model.Finding {
 		return nil
 	}
 	var res []model.Finding
-	var name, image, lastUsed, deletable, ident string
-	flush := func() {
-		if ident == "" || image == "" {
-			return
+	for _, r := range parseSimRuntimes(out) {
+		if r.ident == "" || r.image == "" {
+			continue
 		}
-		u := fsx.MeasureWithin(image, time.Minute)
+		u := e.measure(r.image)
 		if u.Bytes < e.Opt.MinBytes {
-			return
+			continue
 		}
-		used, _ := time.Parse("2006-01-02 15:04:05 -0700", lastUsed)
+		used, _ := time.Parse("2006-01-02 15:04:05 -0700", r.lastUsed)
 		when := "Last use is unknown."
 		if !used.IsZero() {
 			when = "Last used " + Ago(e.Now, used) + "."
 		}
 		f := model.Finding{
-			ID: id("simrt", ident), Rule: "simulator-runtime", Category: catDev, Title: "Simulator runtime " + name, Paths: []string{image},
+			ID: id("simrt", r.ident), Rule: "simulator-runtime", Category: catDev, Title: "Simulator runtime " + r.name, Paths: []string{r.image},
 			Bytes: u.Bytes, Files: 1, Safety: model.Review, Confidence: "high", LastUsed: used, UsedSource: "simctl Last Used At",
 			Reasons:  []string{"Xcode keeps each simulator runtime as a disk image. " + when},
 			Risks:    []string{"Simulators that use this runtime go away. Never delete the image file: it is under System Integrity Protection and simctl tracks it."},
 			Verify:   []string{"xcrun simctl runtime list -v"},
-			Commands: []string{"xcrun simctl runtime delete " + ident + "   # or all unused for 90 days: xcrun simctl runtime delete --notUsedSinceDays 90 --dry-run"},
+			Commands: []string{"xcrun simctl runtime delete " + r.ident + "   # or all unused for 90 days: xcrun simctl runtime delete --notUsedSinceDays 90 --dry-run"},
 			Restore:  "Xcode > Settings > Components, or xcodebuild -downloadPlatform iOS",
 		}
-		if deletable == "NO" {
+		if r.deletable == "NO" {
 			f.Safety = model.Keep
 			f.Commands = []string{"simctl says this runtime is not deletable. Manage it in Xcode > Settings > Components."}
 		}
 		res = append(res, f)
 	}
-	for _, r := range parseSimRuntimes(out) {
-		name, ident, image, lastUsed, deletable = r.name, r.ident, r.image, r.lastUsed, r.deletable
-		flush()
-	}
-	ident = ""
-	flush()
 	return res
 }
 
@@ -329,7 +356,7 @@ func (e *Env) sandboxCaches(claimed []string) []model.Finding {
 		if isClaimed(d, claimed) {
 			return nil
 		}
-		u := fsx.MeasureWithin(d, time.Minute)
+		u := e.measure(d)
 		if u.Bytes < e.Opt.MinBytes {
 			return nil
 		}
@@ -349,8 +376,6 @@ func (e *Env) sandboxCaches(claimed []string) []model.Finding {
 
 type simRT struct{ name, ident, image, lastUsed, deletable string }
 
-// parseSimRuntimes reads "xcrun simctl runtime list -v". Formats differ between Xcode versions, so a runtime
-// starts at any line that holds its UUID outside a "key: value" field, and its fields are the lines after it.
 func parseSimRuntimes(out string) []simRT {
 	uuid := regexp.MustCompile(`[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}`)
 	field := regexp.MustCompile(`^([A-Z][A-Za-z ]{1,30}):\s*(.*)$`)
