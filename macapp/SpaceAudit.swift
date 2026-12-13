@@ -526,6 +526,154 @@ final class HomeWatcher: @unchecked Sendable {
     }
 }
 
+// MARK: - Explicit State Machines
+
+enum RunKind: Equatable {
+    case quickScan
+    case fullScan
+    case fullRecheck
+
+    var isRecheck: Bool { self == .fullRecheck }
+    var isQuick: Bool { self == .quickScan }
+    var defaultSteps: Int { self == .quickScan ? 7 : 10 }
+    var initialProgress: String {
+        switch self {
+        case .quickScan: return "Starting quick scan"
+        case .fullScan: return "Starting full scan"
+        case .fullRecheck: return "Rechecking the items of the last full scan"
+        }
+    }
+}
+
+enum RunOrigin: Equatable {
+    case foregroundBlocking
+    case userBackground
+    case autoBackground
+
+    var isBackground: Bool { self != .foregroundBlocking }
+    var isAuto: Bool { self == .autoBackground }
+    var reportsErrorsToUser: Bool { self != .autoBackground }
+}
+
+enum StartDecision: Equatable {
+    case start
+    case preemptAutoThenStart
+    case ignore
+}
+
+struct ActiveRun {
+    let id: UUID
+    let kind: RunKind
+    let origin: RunOrigin
+    let started: Date
+    let process: Process
+    var sheetOpen: Bool
+}
+
+enum RunnerState {
+    case idle
+    case running(ActiveRun)
+
+    var active: ActiveRun? {
+        if case .running(let run) = self { return run }
+        return nil
+    }
+    var isRunning: Bool { active != nil }
+    var isBackground: Bool { active?.origin.isBackground ?? false }
+    var isForegroundBlocking: Bool { active?.origin == .foregroundBlocking }
+    var isAutoBackground: Bool { active?.origin.isAuto ?? false }
+    var blocksUserStart: Bool { active.map { !$0.origin.isAuto } ?? false }
+    var isSheetOpen: Bool { active?.sheetOpen ?? false }
+
+    func decisionForStart(auto: Bool) -> StartDecision {
+        guard case .running(let current) = self else { return .start }
+        return (current.origin.isAuto && !auto) ? .preemptAutoThenStart : .ignore
+    }
+
+    static func origin(auto: Bool, hasReport: Bool) -> RunOrigin {
+        if auto { return .autoBackground }
+        return hasReport ? .userBackground : .foregroundBlocking
+    }
+}
+
+enum LiveMode: Equatable {
+    case active
+    case paused
+}
+
+struct LiveEnvironment: Equatable {
+    var isSleeping = false
+    var isHidden = false
+    var isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+}
+
+struct ActiveTargetedRecheck {
+    let id: UUID
+    let ids: [String]
+    let process: Process
+}
+
+enum TargetedRecheckState {
+    case idle
+    case running(ActiveTargetedRecheck)
+
+    var active: ActiveTargetedRecheck? {
+        if case .running(let r) = self { return r }
+        return nil
+    }
+    var isRunning: Bool { active != nil }
+}
+
+enum ActiveSheet: Identifiable {
+    case scanDetails
+    case recheck(RecheckReport)
+
+    var id: String {
+        switch self {
+        case .scanDetails: return "scanDetails"
+        case .recheck(let r): return "recheck-\(r.checkedAt.timeIntervalSince1970)"
+        }
+    }
+}
+
+enum FDABannerState: Equatable {
+    case hidden
+    case off(partialCount: Int)
+    case grantedNeedsRescan(scanning: Bool)
+
+    static func resolve(hasFDA: Bool, noFullDisk: Bool, partialCount: Int, scanRunning: Bool, dismissedForGrant: Bool?) -> FDABannerState {
+        if dismissedForGrant == hasFDA { return .hidden }
+        if !hasFDA { return .off(partialCount: partialCount) }
+        if noFullDisk { return .grantedNeedsRescan(scanning: scanRunning) }
+        return .hidden
+    }
+}
+
+enum SafetyFilter: String, CaseIterable, Hashable {
+    case all, safe, review, risky, keep
+
+    var title: String { rawValue.capitalized }
+
+    func matches(_ safety: String) -> Bool {
+        self == .all || safety == rawValue
+    }
+}
+
+enum SidebarRoute: Hashable {
+    case overview
+    case folders
+    case findings(SafetyFilter)
+    case inventory(String)
+
+    init(cliArg: String) {
+        if cliArg == "overview" { self = .overview }
+        else if cliArg == "areas" || cliArg == "folders" { self = .folders }
+        else if cliArg.hasPrefix("inv:") { self = .inventory(String(cliArg.dropFirst(4))) }
+        else if let f = SafetyFilter(rawValue: cliArg) { self = .findings(f) }
+        else { self = .overview }
+    }
+}
+
 // MARK: - Scanner Engine
 
 @MainActor
@@ -537,26 +685,20 @@ final class Scanner: ObservableObject {
     @Published var sessionStartAvailable: Int64?
     @Published var liveChanges: [String: LiveChange] = [:]
 
-    @Published var running = false
-    @Published var backgroundScan = false
-    @Published var autoBackgroundScan = false
-    @Published var liveRechecking = false
-    @Published var showScanSheet = false
-    @Published var liveEnabled = true
-    @Published var liveStatusText = "Live"
+    @Published private(set) var runnerState: RunnerState = .idle
+    @Published private(set) var liveMode: LiveMode = .active
+    @Published private(set) var env = LiveEnvironment()
+    @Published private(set) var targetedRecheck: TargetedRecheckState = .idle
     @Published var hasFullDiskAccess = Scanner.checkFullDiskAccess()
+    @Published var recheckResult: RecheckReport?
+    @Published var error: String?
 
     @Published var progress = ""
-    @Published var error: String?
-    @Published var started = Date()
     @Published var event: ScanEvent?
     @Published var stepTitles: [Int: String] = [:]
     @Published var files: Int64 = 0
     @Published var bytesRead: Int64 = 0
     @Published var currentPath = ""
-    @Published var quick = true
-    @Published var mode = "scan"
-    @Published var recheck: RecheckReport?
 
     @Published var stepDurations: [Double]?
     @Published var stepStarts: [Int: Date] = [:]
@@ -565,22 +707,46 @@ final class Scanner: ObservableObject {
     @Published var byteRate: [Double] = []
 
     private var lastSample: (Date, Int64, Int64)?
-    private var process: Process?
-    private var recheckProcess: Process?
-    private var activeRunID = UUID()
-    private var cancelled = false
-
     private var homeWatcher: HomeWatcher?
     private var volumeTimer: Timer?
     private var refreshTimer: Timer?
     private var debounceWork: DispatchWorkItem?
     private var pendingIDs = Set<String>()
     private var lastSavedMtime: Date?
-    private var isSleeping = false
-    private var isHidden = false
     private var observers: [NSObjectProtocol] = []
 
     let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+
+    var liveEnabled: Bool { liveMode == .active }
+    var liveRechecking: Bool { targetedRecheck.isRunning }
+
+    var liveStatusText: String {
+        Self.computeLiveStatus(
+            mode: liveMode,
+            env: env,
+            primaryRunning: runnerState.isRunning,
+            targetedRunning: targetedRecheck.isRunning
+        )
+    }
+
+    var presentedSheet: ActiveSheet? {
+        if runnerState.isSheetOpen { return .scanDetails }
+        if let r = recheckResult { return .recheck(r) }
+        return nil
+    }
+
+    nonisolated static func computeLiveStatus(mode: LiveMode, env: LiveEnvironment, primaryRunning: Bool, targetedRunning: Bool) -> String {
+        switch mode {
+        case .paused:
+            return "Paused"
+        case .active:
+            if env.isSleeping { return "Paused (sleep)" }
+            if env.isLowPower { return "Live (Low Power)" }
+            if primaryRunning || targetedRunning { return "Live · Updating" }
+            if env.isHidden { return "Live (idle)" }
+            return "Live"
+        }
+    }
 
     var cli: URL {
         if let u = Bundle.main.url(forResource: "spaceaudit", withExtension: nil) { return u }
@@ -591,6 +757,7 @@ final class Scanner: ObservableObject {
 
     nonisolated static let stateDir: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/spaceaudit")
+    nonisolated static let lockURL: URL = stateDir.appendingPathComponent(".lock")
     nonisolated static let lastScanURL: URL = stateDir.appendingPathComponent("last-scan.json")
     nonisolated static let historyURL: URL = stateDir.appendingPathComponent("history.jsonl")
     nonisolated static let scheduledReport: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -613,6 +780,21 @@ final class Scanner: ObservableObject {
         }
     }
 
+    // Takes the same shared flock as Go's state.Load so reads never collide with state.Save.
+    @_silgen_name("flock")
+    nonisolated private static func bsdFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+    nonisolated private static func withStateReadLock<T>(_ body: () -> T) -> T {
+        let fd = Darwin.open(lockURL.path, O_RDONLY)
+        if fd < 0 { return body() }
+        defer { Darwin.close(fd) }
+        if bsdFlock(fd, LOCK_SH) == 0 {
+            defer { _ = bsdFlock(fd, LOCK_UN) }
+            return body()
+        }
+        return body()
+    }
+
     init() {
         installLifecycleObservers()
     }
@@ -624,63 +806,93 @@ final class Scanner: ObservableObject {
             Task { @MainActor in self?.shutdown() }
         })
         observers.append(nc.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isHidden = true; self?.updateLiveStatus() }
+            Task { @MainActor in self?.env.isHidden = true }
         })
         observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshFullDiskAccess()
-                self?.pollVolume()
-                self?.reloadIfNewerOnDisk()
-            }
+            Task { @MainActor in self?.onReturnToForeground() }
         })
         observers.append(nc.addObserver(forName: NSApplication.didUnhideNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                self?.isHidden = false
-                self?.refreshFullDiskAccess()
-                self?.pollVolume()
-                self?.reloadIfNewerOnDisk()
-                self?.updateLiveStatus()
-            }
+            Task { @MainActor in self?.onReturnToForeground() }
+        })
+        observers.append(nc.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.env.isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled }
         })
         observers.append(wnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.isSleeping = true; self?.updateLiveStatus() }
+            Task { @MainActor in
+                guard let self else { return }
+                self.env.isSleeping = true
+                self.cancelTargetedRecheck(clearPending: false)
+                if self.runnerState.isAutoBackground {
+                    self.cancel(reason: "system sleep")
+                }
+            }
         })
         observers.append(wnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                self?.isSleeping = false
-                self?.refreshFullDiskAccess()
-                self?.pollVolume()
-                self?.reloadIfNewerOnDisk()
-                self?.updateLiveStatus()
+                guard let self else { return }
+                self.env.isSleeping = false
+                self.onReturnToForeground()
             }
         })
+    }
+
+    private func onReturnToForeground() {
+        env.isHidden = false
+        env.isLowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        refreshFullDiskAccess(autoRescanIfGranted: true)
+        pollVolume()
+        if liveMode == .active {
+            reloadIfNewerOnDisk()
+            flushPendingRechecks()
+        }
     }
 
     func shutdown() {
         homeWatcher?.stop()
+        homeWatcher = nil
         volumeTimer?.invalidate()
+        volumeTimer = nil
         refreshTimer?.invalidate()
-        debounceWork?.cancel()
-        process?.terminate()
-        recheckProcess?.terminate()
+        refreshTimer = nil
+        cancelTargetedRecheck(clearPending: true)
+        cancel(reason: "app terminating")
     }
 
-    // Loads last-scan.json and history.jsonl from disk immediately so launch never shows a blank screen.
+    func setScanSheetOpen(_ open: Bool) {
+        guard case .running(var run) = runnerState else { return }
+        run.sheetOpen = open
+        runnerState = .running(run)
+    }
+
+    func dismissSheet() {
+        if runnerState.isSheetOpen {
+            setScanSheetOpen(false)
+        } else {
+            recheckResult = nil
+        }
+    }
+
+    // Loads last-scan.json and history.jsonl under LOCK_SH so launch never shows a blank screen or torn JSON.
     @discardableResult
     func loadCachedState() -> Bool {
-        let hist = Self.readHistory(limit: 120)
-        if !hist.isEmpty { diskHistory = hist }
-        guard let data = try? Data(contentsOf: Self.lastScanURL) else { return false }
+        let snapshot: (history: [HistoryPoint], data: Data?, mtime: Date?) = Self.withStateReadLock {
+            let hist = Self.readHistoryUnlocked(limit: 120)
+            let data = try? Data(contentsOf: Self.lastScanURL)
+            let mtime = Self.fileMtime(Self.lastScanURL)
+            return (hist, data, mtime)
+        }
+        if !snapshot.history.isEmpty { diskHistory = snapshot.history }
+        guard let data = snapshot.data else { return false }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601withFractions
         guard let saved = try? dec.decode(Report.self, from: data) else { return false }
-        lastSavedMtime = Self.fileMtime(Self.lastScanURL)
+        lastSavedMtime = snapshot.mtime
         applyReport(saved, clearChanges: true)
         return true
     }
 
     func reloadIfNewerOnDisk() {
-        guard !running, let mtime = Self.fileMtime(Self.lastScanURL) else { return }
+        guard !runnerState.isRunning, !targetedRecheck.isRunning, let mtime = Self.fileMtime(Self.lastScanURL) else { return }
         if lastSavedMtime == nil || mtime > lastSavedMtime! {
             _ = loadCachedState()
         }
@@ -701,15 +913,25 @@ final class Scanner: ObservableObject {
         return false
     }
 
-    func refreshFullDiskAccess() {
-        hasFullDiskAccess = Self.checkFullDiskAccess()
+    func refreshFullDiskAccess(autoRescanIfGranted: Bool = false) {
+        let wasGranted = hasFullDiskAccess
+        let nowGranted = Self.checkFullDiskAccess()
+        hasFullDiskAccess = nowGranted
+        if autoRescanIfGranted && !wasGranted && nowGranted && index.noFullDisk && liveMode == .active && !runnerState.isRunning {
+            let skipHistory = (diskHistory.last.map { Date().timeIntervalSince($0.at) } ?? 99999) < 1800
+            scan(quick: false, lowPriority: true, noHistory: skipHistory, auto: true)
+        }
     }
 
-    private static func fileMtime(_ url: URL) -> Date? {
+    nonisolated private static func fileMtime(_ url: URL) -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
     }
 
     nonisolated static func readHistory(limit: Int) -> [HistoryPoint] {
+        withStateReadLock { readHistoryUnlocked(limit: limit) }
+    }
+
+    nonisolated private static func readHistoryUnlocked(limit: Int) -> [HistoryPoint] {
         guard let text = try? String(contentsOf: historyURL, encoding: .utf8) else { return [] }
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601withFractions
@@ -734,6 +956,15 @@ final class Scanner: ObservableObject {
         if clearChanges { liveChanges = [:] }
     }
 
+    private func ensureHomeWatcher() {
+        guard liveMode == .active, homeWatcher == nil else { return }
+        let watcher = HomeWatcher(home: homePath) { [weak self] paths in
+            Task { @MainActor in self?.handleFileSystemChanges(paths) }
+        }
+        watcher.start(path: homePath)
+        homeWatcher = watcher
+    }
+
     func startLiveMonitoring() {
         pollVolume()
         if volumeTimer == nil {
@@ -746,64 +977,30 @@ final class Scanner: ObservableObject {
                 Task { @MainActor in self?.maybePeriodicRefresh() }
             }
         }
-        if liveEnabled && homeWatcher == nil {
-            let watcher = HomeWatcher(home: homePath) { [weak self] paths in
-                Task { @MainActor in self?.handleFileSystemChanges(paths) }
-            }
-            watcher.start(path: homePath)
-            homeWatcher = watcher
-        }
-        updateLiveStatus()
+        ensureHomeWatcher()
     }
 
     func toggleLive() {
-        liveEnabled.toggle()
-        if liveEnabled {
-            if homeWatcher == nil {
-                let watcher = HomeWatcher(home: homePath) { [weak self] paths in
-                    Task { @MainActor in self?.handleFileSystemChanges(paths) }
-                }
-                watcher.start(path: homePath)
-                homeWatcher = watcher
-            }
+        switch liveMode {
+        case .paused:
+            liveMode = .active
+            ensureHomeWatcher()
             pollVolume()
             reloadIfNewerOnDisk()
-        } else {
+            flushPendingRechecks()
+        case .active:
+            liveMode = .paused
             homeWatcher?.stop()
             homeWatcher = nil
-            debounceWork?.cancel()
-            pendingIDs.removeAll()
-            if liveRechecking {
-                recheckProcess?.terminate()
-                recheckProcess = nil
-                liveRechecking = false
+            cancelTargetedRecheck(clearPending: true)
+            if runnerState.isAutoBackground {
+                cancel(reason: "live paused")
             }
-            if running && autoBackgroundScan {
-                cancel()
-            }
-        }
-        updateLiveStatus()
-    }
-
-    private func updateLiveStatus() {
-        if !liveEnabled {
-            liveStatusText = "Paused"
-        } else if isSleeping {
-            liveStatusText = "Paused (sleep)"
-        } else if ProcessInfo.processInfo.isLowPowerModeEnabled {
-            liveStatusText = "Live (Low Power)"
-        } else if running || liveRechecking {
-            liveStatusText = "Live · Updating"
-        } else if isHidden {
-            liveStatusText = "Live (idle)"
-        } else {
-            liveStatusText = "Live"
         }
     }
 
     private func onVolumeTick() {
-        guard !isSleeping else { return }
-        if isHidden { return }
+        guard liveMode == .active, !env.isSleeping, !env.isHidden else { return }
         pollVolume()
         reloadIfNewerOnDisk()
     }
@@ -838,7 +1035,7 @@ final class Scanner: ObservableObject {
     }
 
     private func handleFileSystemChanges(_ paths: [String]) {
-        guard liveEnabled, !isSleeping, report != nil else { return }
+        guard liveMode == .active, !env.isSleeping, report != nil else { return }
         let matched = index.matchingFindingIDs(for: paths)
         guard !matched.isEmpty else { return }
         pendingIDs.formUnion(matched)
@@ -851,32 +1048,41 @@ final class Scanner: ObservableObject {
     }
 
     private func flushPendingRechecks() {
-        guard liveEnabled, !running, !liveRechecking, !pendingIDs.isEmpty else { return }
+        guard liveMode == .active, !env.isSleeping, !runnerState.isRunning, !targetedRecheck.isRunning, !pendingIDs.isEmpty else { return }
         let batch = Array(pendingIDs.prefix(25))
         pendingIDs.subtract(batch)
         runLiveTargetedRecheck(ids: batch)
     }
 
     private func maybePeriodicRefresh() {
-        guard liveEnabled, !isSleeping, !isHidden, !running, !liveRechecking else { return }
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { return }
+        guard liveMode == .active, !env.isSleeping, !env.isHidden, !env.isLowPower, !runnerState.isRunning, !targetedRecheck.isRunning else { return }
         let age = report.map { Date().timeIntervalSince($0.generatedAt) } ?? 99999
         if age >= 840 {
             let skipHistory = (diskHistory.last.map { Date().timeIntervalSince($0.at) } ?? 99999) < 1800
-            scan(quick: false, lowPriority: true, background: true, noHistory: skipHistory, auto: true)
+            scan(quick: false, lowPriority: true, noHistory: skipHistory, auto: true)
         }
     }
 
-    func cancel() {
-        cancelled = true
-        activeRunID = UUID()
-        process?.terminate()
-        process = nil
-        running = false
-        backgroundScan = false
-        autoBackgroundScan = false
-        showScanSheet = false
-        updateLiveStatus()
+    private func cancelTargetedRecheck(clearPending: Bool) {
+        debounceWork?.cancel()
+        debounceWork = nil
+        if case .running(let active) = targetedRecheck {
+            if !clearPending {
+                pendingIDs.formUnion(active.ids)
+            }
+            targetedRecheck = .idle
+            active.process.terminate()
+        }
+        if clearPending {
+            pendingIDs.removeAll()
+        }
+    }
+
+    func cancel(reason: String = "user cancelled") {
+        guard case .running(let run) = runnerState else { return }
+        Scanner.log("\(run.kind.isRecheck ? "recheck" : "scan") cancelled (\(reason))")
+        runnerState = .idle
+        run.process.terminate()
     }
 
     nonisolated static func lastDurations(quick: Bool) -> [Double]? {
@@ -907,38 +1113,38 @@ final class Scanner: ObservableObject {
         return best
     }
 
-    func scan(quick: Bool, lowPriority: Bool = false, background: Bool = false, noHistory: Bool = false, auto: Bool = false) {
-        if running {
-            if autoBackgroundScan && !auto {
-                cancel()
-            } else {
-                return
-            }
-        }
-        refreshFullDiskAccess()
-        let runID = UUID()
-        activeRunID = runID
-        running = true
-        backgroundScan = background || report != nil
-        autoBackgroundScan = auto
-        error = nil
-        progress = quick ? "Starting quick scan" : "Starting full scan"
-        started = Date()
+    private func resetTelemetry(for kind: RunKind) {
+        progress = kind.initialProgress
         event = nil
         stepTitles = [:]
         files = 0
         bytesRead = 0
         currentPath = ""
-        self.quick = quick
-        cancelled = false
-        mode = "scan"
-        stepDurations = Scanner.lastDurations(quick: quick)
+        stepDurations = kind.isRecheck ? nil : Scanner.lastDurations(quick: kind.isQuick)
         stepStarts = [:]
         foundAtStep = [:]
         rate = []
         byteRate = []
         lastSample = nil
-        updateLiveStatus()
+    }
+
+    func scan(quick: Bool, lowPriority: Bool = false, noHistory: Bool = false, auto: Bool = false) {
+        switch runnerState.decisionForStart(auto: auto) {
+        case .ignore:
+            return
+        case .preemptAutoThenStart:
+            cancel(reason: "preempted by user scan")
+        case .start:
+            break
+        }
+        cancelTargetedRecheck(clearPending: !quick)
+        refreshFullDiskAccess()
+
+        let kind: RunKind = quick ? .quickScan : .fullScan
+        let origin = RunnerState.origin(auto: auto, hasReport: report != nil)
+        let runID = UUID()
+        error = nil
+        resetTelemetry(for: kind)
 
         let exe = cli
         Scanner.log("scan start quick=\(quick) lowPriority=\(lowPriority)")
@@ -953,21 +1159,21 @@ final class Scanner: ObservableObject {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        process = p
+        runnerState = .running(ActiveRun(id: runID, kind: kind, origin: origin, started: Date(), process: p, sheetOpen: false))
 
         let buf = LineBuffer()
         let errCollector = StderrCollector()
         let handleLine: @Sendable (String) -> Void = { line in
             if line.hasPrefix("event: "), let ev = try? JSONDecoder().decode(ScanEvent.self, from: Data(line.dropFirst(7).utf8)) {
                 Task { @MainActor in
-                    guard self.activeRunID == runID else { return }
+                    guard self.runnerState.active?.id == runID else { return }
                     self.apply(ev)
                 }
                 if ev.files == nil { Scanner.log("step \(ev.step)/\(ev.steps) \(ev.title) found=\(ev.found)") }
             } else if line.hasPrefix("progress: ") {
                 let t = String(line.dropFirst(10))
                 Task { @MainActor in
-                    guard self.activeRunID == runID else { return }
+                    guard self.runnerState.active?.id == runID else { return }
                     self.progress = t
                 }
             } else {
@@ -988,13 +1194,14 @@ final class Scanner: ObservableObject {
             do { try p.run() } catch {
                 err.fileHandleForReading.readabilityHandler = nil
                 await MainActor.run {
-                    guard self.activeRunID == runID else { return }
-                    self.error = "Cannot start \(exe.path): \(error.localizedDescription)"
-                    self.running = false
-                    self.backgroundScan = false
-                    self.autoBackgroundScan = false
-                    self.process = nil
-                    self.updateLiveStatus()
+                    guard self.runnerState.active?.id == runID else { return }
+                    self.runnerState = .idle
+                    let msg = "Cannot start \(exe.path): \(error.localizedDescription)"
+                    Scanner.log("scan launch failed: \(msg)")
+                    if origin.reportsErrorsToUser {
+                        self.error = msg
+                    }
+                    self.flushPendingRechecks()
                 }
                 return
             }
@@ -1007,7 +1214,8 @@ final class Scanner: ObservableObject {
             let result = Result { try dec.decode(Report.self, from: data) }
             let stderrText = errCollector.joined()
             await MainActor.run {
-                guard self.activeRunID == runID else { return }
+                guard self.runnerState.active?.id == runID else { return }
+                self.runnerState = .idle
                 switch result {
                 case .success(let r):
                     self.applyReport(r, clearChanges: true)
@@ -1015,24 +1223,16 @@ final class Scanner: ObservableObject {
                     self.pollVolume()
                     Scanner.log("scan done findings=\(r.findings.count) seconds=\(Int(r.durationSec))")
                 case .failure(let e):
-                    if self.cancelled {
-                        Scanner.log("scan cancelled")
-                    } else if !background {
-                        let detail = stderrText.isEmpty ? e.localizedDescription : stderrText
+                    let detail = stderrText.isEmpty ? e.localizedDescription : stderrText
+                    if origin.reportsErrorsToUser {
                         self.error = "Scan exited with status \(exitCode): \(detail)"
                         Scanner.log("scan failed exit=\(exitCode): \(detail)")
                     } else {
-                        Scanner.log("background scan failed exit=\(exitCode): \(stderrText)")
+                        Scanner.log("auto background scan failed exit=\(exitCode): \(detail)")
                     }
                 }
-                self.running = false
-                self.backgroundScan = false
-                self.autoBackgroundScan = false
-                self.showScanSheet = false
-                self.process = nil
                 self.refreshFullDiskAccess()
-                self.updateLiveStatus()
-                if !self.pendingIDs.isEmpty { self.flushPendingRechecks() }
+                self.flushPendingRechecks()
             }
         }
     }
@@ -1067,9 +1267,8 @@ final class Scanner: ObservableObject {
 
     // Targeted silent background recheck for FSEvents or single-item "Recheck item" button.
     func runLiveTargetedRecheck(ids: [String]) {
-        guard !ids.isEmpty, !liveRechecking, report != nil else { return }
-        liveRechecking = true
-        updateLiveStatus()
+        guard !ids.isEmpty, !runnerState.isRunning, !targetedRecheck.isRunning, report != nil else { return }
+        let recheckID = UUID()
         let exe = cli
         let idArg = ids.joined(separator: ",")
         let p = Process()
@@ -1079,7 +1278,7 @@ final class Scanner: ObservableObject {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        recheckProcess = p
+        targetedRecheck = .running(ActiveTargetedRecheck(id: recheckID, ids: ids, process: p))
 
         // Drain stderr so the subprocess never blocks on a full pipe buffer.
         err.fileHandleForReading.readabilityHandler = { h in
@@ -1090,9 +1289,8 @@ final class Scanner: ObservableObject {
             do { try p.run() } catch {
                 err.fileHandleForReading.readabilityHandler = nil
                 await MainActor.run {
-                    self.liveRechecking = false
-                    self.recheckProcess = nil
-                    self.updateLiveStatus()
+                    guard self.targetedRecheck.active?.id == recheckID else { return }
+                    self.targetedRecheck = .idle
                 }
                 return
             }
@@ -1103,14 +1301,13 @@ final class Scanner: ObservableObject {
             dec.dateDecodingStrategy = .iso8601withFractions
             let parsed = try? dec.decode(RecheckReport.self, from: data)
             await MainActor.run {
-                self.liveRechecking = false
-                self.recheckProcess = nil
+                guard self.targetedRecheck.active?.id == recheckID else { return }
+                self.targetedRecheck = .idle
                 if let r = parsed {
                     self.mergeLiveRecheck(r)
                 }
                 self.pollVolume()
-                self.updateLiveStatus()
-                if !self.pendingIDs.isEmpty { self.flushPendingRechecks() }
+                self.flushPendingRechecks()
             }
         }
     }
@@ -1147,29 +1344,21 @@ final class Scanner: ObservableObject {
 
     // Measures again all items of the last full scan and opens the Recheck comparison sheet.
     func runRecheck() {
-        if running {
-            if autoBackgroundScan {
-                cancel()
-            } else {
-                return
-            }
+        switch runnerState.decisionForStart(auto: false) {
+        case .ignore:
+            return
+        case .preemptAutoThenStart:
+            cancel(reason: "preempted by user recheck")
+        case .start:
+            break
         }
+        cancelTargetedRecheck(clearPending: false)
+
         let runID = UUID()
-        activeRunID = runID
-        running = true
-        backgroundScan = report != nil
-        autoBackgroundScan = false
+        let origin = RunnerState.origin(auto: false, hasReport: report != nil)
         error = nil
-        progress = "Rechecking the items of the last full scan"
-        started = Date()
-        event = nil
-        stepTitles = [:]
-        files = 0
-        bytesRead = 0
-        currentPath = ""
-        mode = "recheck"
-        cancelled = false
-        updateLiveStatus()
+        recheckResult = nil
+        resetTelemetry(for: .fullRecheck)
 
         let exe = cli
         Scanner.log("recheck start")
@@ -1179,14 +1368,14 @@ final class Scanner: ObservableObject {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        process = p
+        runnerState = .running(ActiveRun(id: runID, kind: .fullRecheck, origin: origin, started: Date(), process: p, sheetOpen: false))
 
         let buf = LineBuffer()
         let errCollector = StderrCollector()
         let handleLine: @Sendable (String) -> Void = { line in
             if line.hasPrefix("event: "), let ev = try? JSONDecoder().decode(ScanEvent.self, from: Data(line.dropFirst(7).utf8)) {
                 Task { @MainActor in
-                    guard self.activeRunID == runID else { return }
+                    guard self.runnerState.active?.id == runID else { return }
                     self.event = ev
                     if let d = ev.detail { self.currentPath = d }
                 }
@@ -1208,13 +1397,10 @@ final class Scanner: ObservableObject {
             do { try p.run() } catch {
                 err.fileHandleForReading.readabilityHandler = nil
                 await MainActor.run {
-                    guard self.activeRunID == runID else { return }
+                    guard self.runnerState.active?.id == runID else { return }
+                    self.runnerState = .idle
                     self.error = "Cannot start \(exe.path): \(error.localizedDescription)"
-                    self.running = false
-                    self.backgroundScan = false
-                    self.mode = "scan"
-                    self.process = nil
-                    self.updateLiveStatus()
+                    self.flushPendingRechecks()
                 }
                 return
             }
@@ -1226,23 +1412,25 @@ final class Scanner: ObservableObject {
             let r = try? dec.decode(RecheckReport.self, from: data)
             let stderrText = errCollector.joined()
             await MainActor.run {
-                guard self.activeRunID == runID else { return }
-                self.running = false
-                self.backgroundScan = false
-                self.autoBackgroundScan = false
-                self.showScanSheet = false
-                self.process = nil
-                self.mode = "scan"
+                guard let active = self.runnerState.active, active.id == runID else { return }
+                let wasSheetOpen = active.sheetOpen
+                self.runnerState = .idle
                 if let r {
                     self.mergeLiveRecheck(r)
-                    self.recheck = r
+                    self.pollVolume()
                     Scanner.log("recheck done items=\(r.items.count) freed=\(r.freed)")
-                } else if self.cancelled {
-                    Scanner.log("recheck cancelled")
+                    if wasSheetOpen {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            guard !self.runnerState.isRunning else { return }
+                            self.recheckResult = r
+                        }
+                    } else {
+                        self.recheckResult = r
+                    }
                 } else {
                     self.error = stderrText.isEmpty ? "No full scan to compare against. Run a Full scan first." : stderrText
                 }
-                self.updateLiveStatus()
+                self.flushPendingRechecks()
             }
         }
     }
@@ -1320,11 +1508,77 @@ func revealExisting(_ paths: [String], onMissing: (() -> Void)? = nil) {
     }
 }
 
+// MARK: - Full Disk Access Banner
+
+struct FDABannerView: View {
+    let state: FDABannerState
+    let cliURL: URL
+    let compact: Bool
+    let onRescan: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        switch state {
+        case .hidden:
+            EmptyView()
+        case .off(let partialCount):
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.blue)
+                if compact {
+                    Text(partialCount > 0
+                         ? "Full Disk Access is off: Desktop, Documents, Downloads and app containers are skipped (\(partialCount) partial findings)."
+                         : "Full Disk Access is off: Desktop, Documents, Downloads and app containers are skipped.")
+                        .font(.callout)
+                } else {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Desktop, Documents, Downloads and other apps' data were not scanned").font(.callout.bold())
+                        Text(partialCount > 0
+                             ? "macOS hid protected folders from \(partialCount) findings. Add SpaceAudit to Full Disk Access once to include them."
+                             : "SpaceAudit skips them so macOS does not prompt on every scan. Add SpaceAudit to Full Disk Access once to include them.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Button(compact ? "Open Settings" : "Open Full Disk Access") {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+                    }.controlSize(.small)
+                    if !compact {
+                        Button("Show scanner") {
+                            NSWorkspace.shared.activateFileViewerSelecting([cliURL])
+                        }.controlSize(.small)
+                    }
+                    Button(action: onDismiss) { Image(systemName: "xmark") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                }
+            }
+            .padding(compact ? 12 : 10)
+            .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: compact ? 10 : 8))
+        case .grantedNeedsRescan(let scanning):
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
+                Text(scanning
+                     ? "Full Disk Access is active. Scanning now to include Desktop, Documents, Downloads and app containers."
+                     : "Full Disk Access is active. Run a scan to include Desktop, Documents, Downloads and app containers.")
+                    .font(.callout)
+                Spacer()
+                if !scanning {
+                    Button("Full scan", action: onRescan).controlSize(.small)
+                }
+                Button(action: onDismiss) { Image(systemName: "xmark") }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+            .padding(compact ? 12 : 10)
+            .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: compact ? 10 : 8))
+        }
+    }
+}
+
 // MARK: - Main Content View
 
 struct ContentView: View {
     @StateObject var scanner = Scanner()
-    @State var level = "overview"
+    @State var route: SidebarRoute = .overview
     @State var category: String?
     @State var unblockedOnly = false
     @State var changedOnly = false
@@ -1332,15 +1586,26 @@ struct ContentView: View {
     @State var selection = Set<Finding.ID>()
     @State var order = [KeyPathComparator(\Finding.levelRank), KeyPathComparator(\Finding.sizeKey, order: .reverse)]
     @State var copiedTag: String?
-    @State var dismissedFDA = false
+    @State var dismissedFDAGrant: Bool?
 
-    var filtered: [Finding] {
+    var fdaBannerState: FDABannerState {
+        FDABannerState.resolve(
+            hasFDA: scanner.hasFullDiskAccess,
+            noFullDisk: scanner.index.noFullDisk,
+            partialCount: scanner.index.partialCount,
+            scanRunning: scanner.runnerState.isRunning,
+            dismissedForGrant: dismissedFDAGrant
+        )
+    }
+
+    func filtered(for filter: SafetyFilter) -> [Finding] {
         let base = scanner.report?.findings ?? []
+        let applyChanged = changedOnly && !scanner.liveChanges.isEmpty
         return base.filter { f in
-            if level != "all" && level != "overview" && f.safety != level { return false }
+            if !filter.matches(f.safety) { return false }
             if let c = category, f.category != c { return false }
             if unblockedOnly && !f.blockers.isEmpty { return false }
-            if changedOnly && scanner.liveChanges[f.id] == nil { return false }
+            if applyChanged && scanner.liveChanges[f.id] == nil { return false }
             if !search.isEmpty {
                 let hay = f.title + " " + f.category + " " + f.paths.joined(separator: " ")
                 if !hay.localizedCaseInsensitiveContains(search) { return false }
@@ -1349,12 +1614,30 @@ struct ContentView: View {
         }.sorted(using: order)
     }
 
-    var maxBytes: Int64 {
-        scanner.index.maxBytesByLevel[level == "overview" ? "all" : level] ?? 1
+    func maxBytes(for filter: SafetyFilter) -> Int64 {
+        scanner.index.maxBytesByLevel[filter.rawValue] ?? 1
     }
 
     var chosen: [Finding] {
         selection.compactMap { scanner.index.byID[$0] }
+    }
+
+    private func selectRoute(_ next: SidebarRoute) {
+        if next != route {
+            route = next
+            category = nil
+            selection.removeAll()
+        }
+    }
+
+    private func reconcileSelectionAndFilters() {
+        selection = selection.filter { scanner.index.byID[$0] != nil }
+        if let c = category, !scanner.index.categories.contains(c) {
+            category = nil
+        }
+        if scanner.liveChanges.isEmpty {
+            changedOnly = false
+        }
     }
 
     var body: some View {
@@ -1364,7 +1647,7 @@ struct ContentView: View {
         } content: {
             VStack(spacing: 0) {
                 contentArea
-                if scanner.running && scanner.backgroundScan {
+                if scanner.runnerState.isBackground {
                     LiveScanBar(scanner: scanner)
                 }
             }
@@ -1377,7 +1660,7 @@ struct ContentView: View {
                 Button { scanner.toggleLive() } label: {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(scanner.liveEnabled ? (scanner.running || scanner.liveRechecking ? Color.orange : Color.green) : Color.secondary.opacity(0.45))
+                            .fill(scanner.liveEnabled ? (scanner.runnerState.isRunning || scanner.liveRechecking ? Color.orange : Color.green) : Color.secondary.opacity(0.45))
                             .frame(width: 7, height: 7)
                         Text(scanner.liveStatusText).font(.callout)
                     }
@@ -1387,29 +1670,32 @@ struct ContentView: View {
 
                 Divider()
 
-                if scanner.running {
+                if scanner.runnerState.isRunning {
                     Button { scanner.cancel() } label: {
                         Label("Stop", systemImage: "stop.circle").labelStyle(.titleAndIcon)
                     }
                     .help("Stop the running scan")
                 }
 
-                Button { scanner.scan(quick: false, lowPriority: false, background: scanner.report != nil) } label: {
+                Button { scanner.scan(quick: false, lowPriority: false) } label: {
                     Label("Full scan", systemImage: "arrow.clockwise").labelStyle(.titleAndIcon)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .help("Scan everything, including project folders, worktrees and duplicates (Cmd+Shift+R)").disabled(scanner.running && !scanner.autoBackgroundScan)
+                .help("Scan everything, including project folders, worktrees and duplicates (Cmd+Shift+R)")
+                .disabled(scanner.runnerState.blocksUserStart)
 
-                Button { scanner.scan(quick: true, lowPriority: false, background: scanner.report != nil) } label: {
+                Button { scanner.scan(quick: true, lowPriority: false) } label: {
                     Label("Quick scan", systemImage: "hare").labelStyle(.titleAndIcon)
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .help("Scan known caches and apps only (under a minute, Cmd+R)").disabled(scanner.running && !scanner.autoBackgroundScan)
+                .help("Scan known caches and apps only (under a minute, Cmd+R)")
+                .disabled(scanner.runnerState.blocksUserStart)
 
                 Button { scanner.runRecheck() } label: {
                     Label("Recheck", systemImage: "checkmark.arrow.trianglehead.counterclockwise").labelStyle(.titleAndIcon)
                 }
-                .help("Measure again all items of the last full scan to see what your cleanup freed").disabled(scanner.running && !scanner.autoBackgroundScan)
+                .help("Measure again all items of the last full scan to see what your cleanup freed")
+                .disabled(scanner.runnerState.blocksUserStart)
 
                 Button { scanner.openHTML() } label: {
                     Label("HTML report", systemImage: "safari").labelStyle(.titleAndIcon)
@@ -1434,7 +1720,7 @@ struct ContentView: View {
             }
         }
         .overlay {
-            if scanner.running && !scanner.backgroundScan {
+            if scanner.runnerState.isForegroundBlocking {
                 ZStack {
                     Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
                     Color.black.opacity(0.06).ignoresSafeArea()
@@ -1442,52 +1728,68 @@ struct ContentView: View {
                 }.transition(.opacity)
             }
         }
-        .sheet(isPresented: $scanner.showScanSheet) {
-            ScanView(scanner: scanner, canHide: true)
-        }
-        .sheet(isPresented: Binding(get: { scanner.recheck != nil }, set: { if !$0 { scanner.recheck = nil } })) {
-            if let r = scanner.recheck { RecheckView(r: r) { scanner.recheck = nil } }
+        .sheet(item: Binding(
+            get: { scanner.presentedSheet },
+            set: { if $0 == nil { scanner.dismissSheet() } }
+        )) { sheet in
+            switch sheet {
+            case .scanDetails:
+                ScanView(scanner: scanner, canHide: true)
+            case .recheck(let r):
+                RecheckView(r: r) { scanner.recheckResult = nil }
+            }
         }
         .alert("SpaceAudit", isPresented: Binding(get: { scanner.error != nil }, set: { if !$0 { scanner.error = nil } })) {
             Button("OK") {}
         } message: {
             Text(scanner.error ?? "")
         }
+        .onChange(of: scanner.report?.generatedAt) { _, _ in
+            reconcileSelectionAndFilters()
+        }
+        .onChange(of: scanner.liveChanges.isEmpty) { _, isEmpty in
+            if isEmpty { changedOnly = false }
+        }
         .onAppear {
             let args = CommandLine.arguments
-            if let i = args.firstIndex(of: "--show"), i + 1 < args.count { level = args[i + 1] }
+            if let i = args.firstIndex(of: "--show"), i + 1 < args.count {
+                route = SidebarRoute(cliArg: args[i + 1])
+            }
             let hadCached = scanner.loadCachedState()
             scanner.startLiveMonitoring()
             if args.contains("--autorecheck") {
                 scanner.runRecheck()
             } else if !hadCached {
-                scanner.scan(quick: !args.contains("--autoscan-full"), lowPriority: false, background: false)
+                scanner.scan(quick: !args.contains("--autoscan-full"), lowPriority: false)
             } else if let rep = scanner.report {
                 let age = Date().timeIntervalSince(rep.generatedAt)
                 if age > 1800 || (scanner.hasFullDiskAccess && scanner.index.noFullDisk) {
                     let skipHistory = (scanner.diskHistory.last.map { Date().timeIntervalSince($0.at) } ?? 99999) < 1800
-                    scanner.scan(quick: false, lowPriority: true, background: true, noHistory: skipHistory, auto: true)
+                    scanner.scan(quick: false, lowPriority: true, noHistory: skipHistory, auto: true)
                 }
             }
         }
     }
 
     var sidebar: some View {
-        List(selection: Binding(get: { level }, set: { level = $0 ?? "overview"; category = nil })) {
+        List(selection: Binding<SidebarRoute?>(
+            get: { route },
+            set: { selectRoute($0 ?? .overview) }
+        )) {
             Section("Report") {
-                Label("Overview", systemImage: "chart.pie").tag("overview")
+                Label("Overview", systemImage: "chart.pie").tag(SidebarRoute.overview)
                 if let areas = scanner.report?.areas, !areas.isEmpty {
-                    Label("Folders", systemImage: "folder.fill").tag("areas")
+                    Label("Folders", systemImage: "folder.fill").tag(SidebarRoute.folders)
                 }
             }
             Section("Recommendations") {
-                ForEach(["all", "safe", "review", "risky", "keep"], id: \.self) { l in
+                ForEach(SafetyFilter.allCases, id: \.self) { f in
                     HStack {
-                        Circle().fill(l == "all" ? Color.secondary : color(l)).frame(width: 8, height: 8)
-                        Text(l.capitalized)
+                        Circle().fill(f == .all ? Color.secondary : color(f.rawValue)).frame(width: 8, height: 8)
+                        Text(f.title)
                         Spacer()
-                        Text("\(scanner.index.counts[l] ?? 0)").foregroundStyle(.secondary).monospacedDigit()
-                    }.tag(l)
+                        Text("\(scanner.index.counts[f.rawValue] ?? 0)").foregroundStyle(.secondary).monospacedDigit()
+                    }.tag(SidebarRoute.findings(f))
                 }
             }
             if let invs = scanner.report?.inventories, !invs.isEmpty {
@@ -1503,7 +1805,7 @@ struct ContentView: View {
                             Text(v.title).lineLimit(1)
                             Spacer()
                             Text(human(v.bytes)).foregroundStyle(.secondary).font(.caption.monospacedDigit())
-                        }.tag("inv:" + v.key)
+                        }.tag(SidebarRoute.inventory(v.key))
                     }
                 }
             }
@@ -1522,12 +1824,23 @@ struct ContentView: View {
 
     @ViewBuilder
     var contentArea: some View {
-        if level.hasPrefix("inv:"), let v = scanner.report?.inventories?.first(where: { "inv:" + $0.key == level }) {
-            InventoryView(inv: v)
-        } else if level == "areas", let areas = scanner.report?.areas {
-            AreasView(areas: areas, home: scanner.report?.home ?? scanner.homePath, unexplained: scanner.report?.unexplained ?? 0)
-                .navigationSplitViewColumnWidth(min: 500, ideal: 660)
-        } else if level == "overview" {
+        switch route {
+        case .inventory(let key):
+            if let v = scanner.report?.inventories?.first(where: { $0.key == key }) {
+                InventoryView(inv: v)
+            } else {
+                VStack(spacing: 10) {
+                    Text("This inventory is not included in the current scan.").foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .folders:
+            AreasView(
+                areas: scanner.report?.areas ?? [],
+                home: scanner.report?.home ?? scanner.homePath,
+                unexplained: scanner.report?.unexplained ?? 0
+            )
+            .navigationSplitViewColumnWidth(min: 500, ideal: 660)
+        case .overview:
             if let r = scanner.report {
                 OverviewView(
                     r: r,
@@ -1537,59 +1850,41 @@ struct ContentView: View {
                     diskHistory: scanner.diskHistory,
                     liveChanges: Array(scanner.liveChanges.values).sorted { $0.updatedAt > $1.updatedAt },
                     cliURL: scanner.cli,
-                    hasFullDiskAccess: scanner.hasFullDiskAccess,
-                    scanRunning: scanner.running,
-                    dismissedFDA: $dismissedFDA,
-                    onRescan: { scanner.scan(quick: false, lowPriority: false, background: true) },
-                    pick: { cat, lvl in level = lvl; category = cat; selection = [] },
-                    open: { f in level = "all"; category = nil; selection = [f.id] }
+                    fdaBanner: fdaBannerState,
+                    onRescan: { scanner.scan(quick: false, lowPriority: false) },
+                    onDismissFDA: { dismissedFDAGrant = scanner.hasFullDiskAccess },
+                    pick: { cat, filter in route = .findings(filter); category = cat; selection = [] },
+                    open: { f in route = .findings(.all); category = nil; selection = [f.id] }
                 )
                 .navigationSplitViewColumnWidth(min: 540, ideal: 700)
             } else {
                 VStack(spacing: 10) {
-                    Text(scanner.running ? "Scanning..." : "No scan yet. Press Quick scan or Full scan.")
+                    Text(scanner.runnerState.isRunning ? "Scanning..." : "No scan yet. Press Quick scan or Full scan.")
                         .foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        } else {
-            findingsTableView
+        case .findings(let filter):
+            findingsTableView(for: filter)
         }
     }
 
-    var findingsTableView: some View {
-        VStack(spacing: 0) {
+    func findingsTableView(for filter: SafetyFilter) -> some View {
+        let rows = filtered(for: filter)
+        let rowMax = maxBytes(for: filter)
+        return VStack(spacing: 0) {
             header
-            if !scanner.hasFullDiskAccess && !dismissedFDA {
-                fdaBanner
-            } else if scanner.hasFullDiskAccess && scanner.index.noFullDisk && !dismissedFDA {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
-                    Text(scanner.running
-                         ? "Full Disk Access is active. Scanning now to include Desktop, Documents, Downloads and app containers."
-                         : "Full Disk Access is active. Run a scan to include Desktop, Documents, Downloads and app containers.")
-                        .font(.callout)
-                    Spacer()
-                    if !scanner.running {
-                        Button("Full scan") {
-                            scanner.scan(quick: false, lowPriority: false, background: true)
-                        }.controlSize(.small)
-                    }
-                    Button { dismissedFDA = true } label: { Image(systemName: "xmark") }
-                        .buttonStyle(.plain).foregroundStyle(.secondary)
-                }.padding(10).background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            if fdaBannerState != .hidden {
+                FDABannerView(
+                    state: fdaBannerState,
+                    cliURL: scanner.cli,
+                    compact: false,
+                    onRescan: { scanner.scan(quick: false, lowPriority: false) },
+                    onDismiss: { dismissedFDAGrant = scanner.hasFullDiskAccess }
+                )
                 .padding(.horizontal, 12).padding(.bottom, 8)
-            } else if !scanner.hasFullDiskAccess && scanner.index.partialCount > 0 && !dismissedFDA {
-                HStack {
-                    Image(systemName: "lock.shield").foregroundStyle(.orange)
-                    Text("macOS hid some folders from \(scanner.index.partialCount) findings, so their sizes are too small. Give SpaceAudit Full Disk Access, then scan again.").font(.callout)
-                    Spacer()
-                    Button("Open Settings") {
-                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
-                    }
-                }.padding(10).background(Color.orange.opacity(0.12)).padding(.horizontal, 12).padding(.bottom, 8)
             }
-            filterBar
-            Table(filtered, selection: $selection, sortOrder: $order) {
+            filterBar(rows: rows)
+            Table(rows, selection: $selection, sortOrder: $order) {
                 TableColumn("Level", value: \.levelRank) { f in
                     HStack(spacing: 6) {
                         Circle().fill(color(f.safety)).frame(width: 7, height: 7)
@@ -1612,7 +1907,7 @@ struct ContentView: View {
                             Text(human(f.bytes)).monospacedDigit().frame(width: 64, alignment: .trailing)
                             GeometryReader { g in
                                 Capsule().fill(color(f.safety).opacity(0.5))
-                                    .frame(width: max(2, g.size.width * Double(f.bytes) / Double(max(1, maxBytes))), height: 4)
+                                    .frame(width: max(2, g.size.width * Double(f.bytes) / Double(max(1, rowMax))), height: 4)
                                     .frame(maxHeight: .infinity)
                             }
                         }
@@ -1640,6 +1935,7 @@ struct ContentView: View {
                         }
                         Divider()
                         Button("Recheck this item") { scanner.runLiveTargetedRecheck(ids: [f.id]) }
+                            .disabled(scanner.liveRechecking || scanner.runnerState.isRunning)
                     }
                 }
                 TableColumn("Category", value: \.category) { f in
@@ -1661,7 +1957,7 @@ struct ContentView: View {
         .navigationSplitViewColumnWidth(min: 520, ideal: 680)
     }
 
-    var filterBar: some View {
+    func filterBar(rows: [Finding]) -> some View {
         HStack(spacing: 10) {
             Menu {
                 Button("All categories") { category = nil }
@@ -1688,33 +1984,11 @@ struct ContentView: View {
 
             Spacer()
 
-            Text("\(filtered.count) items · \(human(filtered.reduce(0) { $0 + $1.bytes }))")
+            Text("\(rows.count) items · \(human(rows.reduce(0) { $0 + $1.bytes }))")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 12).padding(.vertical, 6)
         .background(Color.primary.opacity(0.025))
-    }
-
-    var fdaBanner: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "hand.raised.fill").foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Desktop, Documents, Downloads and other apps' data were not scanned").font(.callout.bold())
-                Text("SpaceAudit skips them so macOS does not prompt on every scan. Add SpaceAudit to Full Disk Access once to include them.").font(.caption).foregroundStyle(.secondary)
-            }
-            Spacer()
-            HStack(spacing: 6) {
-                Button("Open Full Disk Access") {
-                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
-                }.controlSize(.small)
-                Button("Show scanner") {
-                    NSWorkspace.shared.activateFileViewerSelecting([scanner.cli])
-                }.controlSize(.small)
-                Button { dismissedFDA = true } label: { Image(systemName: "xmark") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-            }
-        }.padding(10).background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 12).padding(.bottom, 8)
     }
 
     @ViewBuilder
@@ -1724,6 +1998,7 @@ struct ContentView: View {
                 f: f,
                 liveChange: scanner.liveChanges[f.id],
                 rechecking: scanner.liveRechecking,
+                canRecheck: !scanner.liveRechecking && !scanner.runnerState.isRunning,
                 onRecheck: { scanner.runLiveTargetedRecheck(ids: [f.id]) },
                 onError: { scanner.error = $0 }
             )
@@ -1733,13 +2008,13 @@ struct ContentView: View {
                 Text("\(selection.count) items · \(human(chosen.reduce(0) { $0 + $1.bytes }))").font(.title3.bold())
                 Text("Use the plan bar to copy or save a plan. A plan runs only the verify commands.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             }.padding()
-        } else if level.hasPrefix("inv:") {
+        } else if case .inventory = route {
             VStack(spacing: 10) {
                 Image(systemName: "list.bullet.indent").font(.system(size: 44)).foregroundStyle(.secondary)
                 Text("Open an item to see its folders").font(.title3)
                 Text("Each part says what it holds and how safe it is to clear. The commands are in Recommendations.").foregroundStyle(.secondary).multilineTextAlignment(.center)
             }.padding()
-        } else if level == "areas" {
+        } else if route == .folders {
             VStack(spacing: 10) {
                 Image(systemName: "folder.fill").font(.system(size: 44)).foregroundStyle(.secondary)
                 Text("Browse disk usage by folder").font(.title3)
@@ -1795,7 +2070,7 @@ struct ContentView: View {
                     }
                 }.frame(height: 8)
             } else {
-                Text(scanner.running ? "Scanning..." : "No scan yet. Press Quick scan or Full scan.").foregroundStyle(.secondary)
+                Text(scanner.runnerState.isRunning ? "Scanning..." : "No scan yet. Press Quick scan or Full scan.").foregroundStyle(.secondary)
             }
         }.padding(12)
     }
@@ -1853,11 +2128,13 @@ struct ContentView: View {
 struct LiveScanBar: View {
     @ObservedObject var scanner: Scanner
 
+    var kind: RunKind { scanner.runnerState.active?.kind ?? .fullScan }
+
     var fraction: Double {
-        let steps = max(1, scanner.event?.steps ?? (scanner.quick ? 7 : 10))
+        let steps = max(1, scanner.event?.steps ?? kind.defaultSteps)
         let cur = scanner.event?.step ?? 0
         if scanner.event?.title == "Done" { return 1 }
-        return min(0.98, max(0.03, Double(scanner.mode == "recheck" ? cur : max(0, cur - 1)) / Double(steps)))
+        return min(0.98, max(0.03, Double(kind.isRecheck ? cur : max(0, cur - 1)) / Double(steps)))
     }
 
     var body: some View {
@@ -1878,7 +2155,7 @@ struct LiveScanBar: View {
                 if scanner.files > 0 {
                     Text("\(scanner.files.formatted()) files").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                Button("Details") { scanner.showScanSheet = true }.controlSize(.small)
+                Button("Details") { scanner.setScanSheetOpen(true) }.controlSize(.small)
                 Button("Cancel") { scanner.cancel() }.controlSize(.small)
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
@@ -1893,6 +2170,7 @@ struct DetailView: View {
     let f: Finding
     let liveChange: LiveChange?
     let rechecking: Bool
+    let canRecheck: Bool
     let onRecheck: () -> Void
     let onError: (String) -> Void
 
@@ -1923,7 +2201,7 @@ struct DetailView: View {
                         } label: {
                             Label(rechecking ? "Checking..." : "Recheck item", systemImage: "arrow.clockwise")
                         }
-                        .controlSize(.small).disabled(rechecking)
+                        .controlSize(.small).disabled(!canRecheck)
                     }
                 }
 
@@ -2124,8 +2402,10 @@ struct ScanView: View {
     let canHide: Bool
     @State private var shown = false
 
-    var recheck: Bool { scanner.mode == "recheck" }
-    var steps: Int { scanner.event?.steps ?? (scanner.quick ? 7 : 10) }
+    var kind: RunKind { scanner.runnerState.active?.kind ?? .fullScan }
+    var started: Date { scanner.runnerState.active?.started ?? Date() }
+    var recheck: Bool { kind.isRecheck }
+    var steps: Int { scanner.event?.steps ?? kind.defaultSteps }
     var current: Int { scanner.event?.step ?? 0 }
     var isDone: Bool { scanner.event?.title == "Done" }
     var stepFraction: Double { steps == 0 ? 0 : Double(recheck ? current : max(0, current - 1)) / Double(steps) }
@@ -2188,7 +2468,7 @@ struct ScanView: View {
                     }
                 }.frame(width: 136, height: 136)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(recheck ? "Rechecking the last full scan" : (scanner.quick ? "Quick scan" : "Full scan")).font(.title2.weight(.semibold))
+                    Text(recheck ? "Rechecking the last full scan" : (kind.isQuick ? "Quick scan" : "Full scan")).font(.title2.weight(.semibold))
                     Text(recheck ? "Each item is measured again; the largest go first." : (scanner.stepTitles[current] ?? scanner.progress))
                         .foregroundStyle(.secondary)
                     Text(scanner.currentPath.isEmpty ? " " : scanner.currentPath)
@@ -2198,7 +2478,7 @@ struct ScanView: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 0) {
-                Metric(label: "Elapsed", value: clock(now.timeIntervalSince(scanner.started)))
+                Metric(label: "Elapsed", value: clock(now.timeIntervalSince(started)))
                 Metric(label: recheck ? "Checked" : "Findings", value: recheck ? "\(current)" : "\(scanner.event?.found ?? 0)")
                 Metric(label: recheck ? "Freed" : "Reclaimable", value: human(scanner.event?.foundBytes ?? 0))
                 Metric(label: "Files read", value: scanner.files.formatted())
@@ -2228,7 +2508,7 @@ struct ScanView: View {
                 Text("Read-only. SpaceAudit changes nothing.").font(.caption).foregroundStyle(.tertiary)
                 Spacer()
                 if canHide {
-                    Button("Hide") { scanner.showScanSheet = false }
+                    Button("Hide") { scanner.setScanSheetOpen(false) }
                 }
                 Button("Cancel", role: .cancel) { scanner.cancel() }.keyboardShortcut(.cancelAction)
             }
@@ -2400,47 +2680,24 @@ struct OverviewView: View {
     let diskHistory: [HistoryPoint]
     let liveChanges: [LiveChange]
     let cliURL: URL
-    let hasFullDiskAccess: Bool
-    let scanRunning: Bool
-    @Binding var dismissedFDA: Bool
+    let fdaBanner: FDABannerState
     let onRescan: () -> Void
-    let pick: (String?, String) -> Void
+    let onDismissFDA: () -> Void
+    let pick: (String?, SafetyFilter) -> Void
     let open: (Finding) -> Void
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 hero
-                if !hasFullDiskAccess && !dismissedFDA {
-                    HStack(alignment: .center, spacing: 10) {
-                        Image(systemName: "hand.raised.fill").foregroundStyle(.blue)
-                        Text("Full Disk Access is off: Desktop, Documents, Downloads and app containers are skipped.")
-                            .font(.callout)
-                        Spacer()
-                        Button("Open Settings") {
-                            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
-                        }.controlSize(.small)
-                        Button { dismissedFDA = true } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                    .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
-                } else if hasFullDiskAccess && index.noFullDisk && !dismissedFDA {
-                    HStack(alignment: .center, spacing: 10) {
-                        Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
-                        Text(scanRunning
-                             ? "Full Disk Access is active. Scanning now to include Desktop, Documents, Downloads and app containers."
-                             : "Full Disk Access is active. Run a scan to include Desktop, Documents, Downloads and app containers.")
-                            .font(.callout)
-                        Spacer()
-                        if !scanRunning {
-                            Button("Full scan") { onRescan() }.controlSize(.small)
-                        }
-                        Button { dismissedFDA = true } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.plain).foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                    .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                if fdaBanner != .hidden {
+                    FDABannerView(
+                        state: fdaBanner,
+                        cliURL: cliURL,
+                        compact: true,
+                        onRescan: onRescan,
+                        onDismiss: onDismissFDA
+                    )
                 }
                 if !liveChanges.isEmpty {
                     card("Changed during this session", "Updated live as files changed on disk.") {
@@ -2474,7 +2731,7 @@ struct OverviewView: View {
                                     detail: "\(b.count) items",
                                     tint: color(b.level),
                                     size: rc.size
-                                ) { pick(b.id == "Other" ? nil : b.id, "all") }
+                                ) { pick(b.id == "Other" ? nil : b.id, .all) }
                                 .position(x: rc.midX, y: rc.midY)
                             }
                         }
@@ -2587,25 +2844,25 @@ struct OverviewView: View {
     }
 
     var levels: some View {
-        let rows: [(String, Int64, String)] = [
-            ("safe", r.totals.safe, "Rebuilt by its tool when needed"),
-            ("review", r.totals.review, "Check it before you clear it"),
-            ("risky", r.totals.risky, "May hold data you need"),
-            ("keep", r.totals.keep, "Listed for information only")
+        let rows: [(SafetyFilter, Int64, String)] = [
+            (.safe, r.totals.safe, "Rebuilt by its tool when needed"),
+            (.review, r.totals.review, "Check it before you clear it"),
+            (.risky, r.totals.risky, "May hold data you need"),
+            (.keep, r.totals.keep, "Listed for information only")
         ]
         return VStack(alignment: .leading, spacing: 12) {
-            ForEach(rows, id: \.0) { lvl, totalBytes, note in
-                Button { pick(nil, lvl) } label: {
+            ForEach(rows, id: \.0) { filter, totalBytes, note in
+                Button { pick(nil, filter) } label: {
                     HStack(alignment: .top, spacing: 10) {
-                        Circle().fill(color(lvl)).frame(width: 8, height: 8).padding(.top, 5)
+                        Circle().fill(color(filter.rawValue)).frame(width: 8, height: 8).padding(.top, 5)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(lvl.capitalized).font(.callout.weight(.medium))
+                            Text(filter.title).font(.callout.weight(.medium))
                             Text(note).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 1) {
                             Text(human(totalBytes)).font(.callout).monospacedDigit()
-                            Text("\(index.counts[lvl] ?? 0) items").font(.caption).foregroundStyle(.secondary)
+                            Text("\(index.counts[filter.rawValue] ?? 0) items").font(.caption).foregroundStyle(.secondary)
                         }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
