@@ -351,6 +351,48 @@ func computeTotals(_ findings: [Finding]) -> Totals {
 }
 
 // Precomputed report index so SwiftUI views do not filter/group on every body evaluation.
+struct SpotlightOverview: Equatable, Sendable {
+    static let empty = SpotlightOverview(indexingStatus: nil, exclusionsValue: nil, exclusionsNote: nil, unexcluded: nil, staleExclusions: nil)
+
+    let indexingStatus: String?
+    let exclusionsValue: String?
+    let exclusionsNote: String?
+    let unexcluded: Finding?
+    let staleExclusions: Finding?
+
+    var hasData: Bool {
+        indexingStatus != nil || exclusionsValue != nil || unexcluded != nil || staleExclusions != nil
+    }
+    var needsAttention: Bool {
+        unexcluded != nil || staleExclusions != nil
+    }
+}
+
+struct WorktreeEcosystemStatus: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let status: String
+    let detail: String?
+    let bytes: Int64
+    let isWarning: Bool
+    let finding: Finding?
+
+    var isOptimized: Bool { finding == nil }
+}
+
+struct WorktreeOverview: Equatable, Sendable {
+    static let empty = WorktreeOverview(ecosystems: [], worktreeCount: 0, safeWorktreeCount: 0, worktreeBytes: 0)
+
+    let ecosystems: [WorktreeEcosystemStatus]
+    let worktreeCount: Int
+    let safeWorktreeCount: Int
+    let worktreeBytes: Int64
+
+    var hasData: Bool {
+        !ecosystems.isEmpty || worktreeCount > 0
+    }
+}
+
 struct ReportIndex: Sendable {
     static let empty = ReportIndex(
         counts: ["all": 0, "safe": 0, "review": 0, "risky": 0, "keep": 0],
@@ -362,7 +404,9 @@ struct ReportIndex: Sendable {
         partialCount: 0,
         noFullDisk: false,
         reclaimTotal: 0,
-        pathIndex: []
+        pathIndex: [],
+        spotlight: .empty,
+        worktrees: .empty
     )
 
     let counts: [String: Int]
@@ -375,6 +419,8 @@ struct ReportIndex: Sendable {
     let noFullDisk: Bool
     let reclaimTotal: Int64
     let pathIndex: [(path: String, id: String)]
+    let spotlight: SpotlightOverview
+    let worktrees: WorktreeOverview
 
     static func build(from r: Report) -> ReportIndex {
         var counts = ["all": r.findings.count, "safe": 0, "review": 0, "risky": 0, "keep": 0]
@@ -431,7 +477,41 @@ struct ReportIndex: Sendable {
             )]
         }
 
-        let noFDA = r.facts?.first(where: { $0.key == "full disk access" })?.value == "no"
+        let factsByKey = Dictionary((r.facts ?? []).map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
+        let byRule = Dictionary(r.findings.map { ($0.rule, $0) }, uniquingKeysWith: { first, _ in first })
+        let spotlight = SpotlightOverview(
+            indexingStatus: factsByKey["spotlight indexing"]?.value,
+            exclusionsValue: factsByKey["spotlight exclusions"]?.value,
+            exclusionsNote: factsByKey["spotlight exclusions"]?.note,
+            unexcluded: byRule["spotlight-unexcluded"],
+            staleExclusions: byRule["spotlight-stale-exclusions"]
+        )
+        var ecosystems: [WorktreeEcosystemStatus] = []
+        if let f = byRule["worktree-opt-node"] {
+            ecosystems.append(WorktreeEcosystemStatus(id: "node", name: "Node / pnpm", status: "Needs optimization", detail: f.reasons.first, bytes: f.bytes, isWarning: false, finding: f))
+        } else if let fact = factsByKey["node worktree cache"] {
+            ecosystems.append(WorktreeEcosystemStatus(id: "node", name: "Node / pnpm", status: fact.value, detail: fact.note, bytes: 0, isWarning: false, finding: nil))
+        }
+        if let f = byRule["worktree-opt-rust"] {
+            let warn = f.title.localizedCaseInsensitiveContains("warning")
+            ecosystems.append(WorktreeEcosystemStatus(id: "rust", name: "Rust / Cargo", status: warn ? "Shared target-dir warning" : "kache not configured", detail: f.reasons.first, bytes: f.bytes, isWarning: warn, finding: f))
+        } else if let fact = factsByKey["rust worktree cache"] {
+            ecosystems.append(WorktreeEcosystemStatus(id: "rust", name: "Rust / Cargo", status: fact.value, detail: fact.note, bytes: 0, isWarning: false, finding: nil))
+        }
+        if let f = byRule["worktree-opt-go"] {
+            ecosystems.append(WorktreeEcosystemStatus(id: "go", name: "Go", status: "Needs optimization", detail: f.reasons.first, bytes: f.bytes, isWarning: false, finding: f))
+        } else if let fact = factsByKey["go worktree cache"] {
+            ecosystems.append(WorktreeEcosystemStatus(id: "go", name: "Go", status: fact.value, detail: fact.note, bytes: 0, isWarning: false, finding: nil))
+        }
+        let wtFindings = r.findings.filter { $0.rule == "git-worktree" }
+        let worktrees = WorktreeOverview(
+            ecosystems: ecosystems,
+            worktreeCount: wtFindings.count,
+            safeWorktreeCount: wtFindings.filter { $0.safety == "safe" }.count,
+            worktreeBytes: wtFindings.reduce(0) { $0 + $1.bytes }
+        )
+
+        let noFDA = factsByKey["full disk access"]?.value == "no"
         let reclaim = r.totals.safe + r.totals.review + r.totals.risky
         return ReportIndex(
             counts: counts,
@@ -443,7 +523,9 @@ struct ReportIndex: Sendable {
             partialCount: partialCount,
             noFullDisk: noFDA,
             reclaimTotal: reclaim,
-            pathIndex: pathIndex
+            pathIndex: pathIndex,
+            spotlight: spotlight,
+            worktrees: worktrees
         )
     }
 
@@ -1626,6 +1708,7 @@ struct ContentView: View {
         if next != route {
             route = next
             category = nil
+            search = ""
             selection.removeAll()
         }
     }
@@ -1853,8 +1936,9 @@ struct ContentView: View {
                     fdaBanner: fdaBannerState,
                     onRescan: { scanner.scan(quick: false, lowPriority: false) },
                     onDismissFDA: { dismissedFDAGrant = scanner.hasFullDiskAccess },
-                    pick: { cat, filter in route = .findings(filter); category = cat; selection = [] },
-                    open: { f in route = .findings(.all); category = nil; selection = [f.id] }
+                    pick: { cat, filter in route = .findings(filter); category = cat; search = ""; selection = [] },
+                    open: { f in route = .findings(.all); category = nil; search = ""; selection = [f.id] },
+                    openWorktrees: { route = .findings(.all); category = "Developer tools"; search = "Git worktree"; selection = [] }
                 )
                 .navigationSplitViewColumnWidth(min: 540, ideal: 700)
             } else {
@@ -2685,6 +2769,7 @@ struct OverviewView: View {
     let onDismissFDA: () -> Void
     let pick: (String?, SafetyFilter) -> Void
     let open: (Finding) -> Void
+    let openWorktrees: () -> Void
 
     var body: some View {
         ScrollView {
@@ -2736,6 +2821,14 @@ struct OverviewView: View {
                             }
                         }
                     }.frame(height: 260)
+                }
+                HStack(alignment: .top, spacing: 18) {
+                    card("Spotlight Search Privacy", "High-churn AI, cache and workspace folders excluded from Spotlight.") {
+                        spotlightCard
+                    }
+                    card("Worktrees & build caches", "Shared stores, APFS clones and compiler caches across git worktrees.") {
+                        worktreeCard
+                    }
                 }
                 if diskHistory.count > 1 {
                     card("Disk history", "Free space across recent full scans.") {
@@ -2817,6 +2910,154 @@ struct OverviewView: View {
             }.font(.caption)
             Text("Scanned \(r.generatedAt.formatted(.relative(presentation: .named))) · took \(clock(r.durationSec)) · \(r.findings.count) findings on \(r.host)")
                 .font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+
+    var spotlightCard: some View {
+        let sp = index.spotlight
+        return VStack(alignment: .leading, spacing: 10) {
+            if !sp.hasData {
+                Text("Run a scan to inspect Spotlight Search Privacy exclusions.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing: 8) {
+                    let isDisabled = sp.indexingStatus == "disabled"
+                    let ok = isDisabled || !sp.needsAttention
+                    Label(
+                        isDisabled ? "Disabled" : (sp.needsAttention ? "Needs attention" : "Optimized"),
+                        systemImage: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption.bold())
+                    .foregroundStyle(ok ? .green : .orange)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background((ok ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+
+                    if let ex = sp.exclusionsValue {
+                        Text("\(ex) excluded").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if sp.needsAttention {
+                        Button("Spotlight Settings") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.Spotlight-Settings.extension") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }.controlSize(.mini)
+                    }
+                }
+
+                if let f = sp.unexcluded {
+                    Button { open(f) } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "magnifyingglass.circle.fill").foregroundStyle(.orange).padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.title).font(.callout.weight(.medium)).lineLimit(2).multilineTextAlignment(.leading)
+                                if let reason = f.reasons.first {
+                                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(human(f.bytes)).font(.callout.monospacedDigit())
+                                Text("Review >").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+
+                if let f = sp.staleExclusions {
+                    Button { open(f) } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "list.bullet.rectangle").foregroundStyle(.orange).padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(f.title).font(.callout.weight(.medium)).lineLimit(2).multilineTextAlignment(.leading)
+                                if let reason = f.reasons.first {
+                                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                }
+                            }
+                            Spacer()
+                            Text("Review >").font(.caption2).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+
+                if !sp.needsAttention && sp.indexingStatus != "disabled" {
+                    Text("All detected AI, package cache and workspace roots are excluded from Spotlight.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let note = sp.exclusionsNote, !note.isEmpty {
+                        Text(note).font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    var worktreeCard: some View {
+        let wt = index.worktrees
+        return VStack(alignment: .leading, spacing: 10) {
+            if !wt.hasData {
+                Text(r.areas == nil
+                     ? "Run a Full scan to inspect git worktrees and build cache sharing."
+                     : "No Node, Rust, Go or git worktree setup detected.")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else {
+                ForEach(wt.ecosystems) { eco in
+                    if let f = eco.finding {
+                        Button { open(f) } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                Circle().fill(eco.isWarning ? Color.red : Color.orange).frame(width: 8, height: 8).padding(.top, 5)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(eco.name).font(.callout.weight(.medium))
+                                        Text(eco.status).font(.caption).foregroundStyle(eco.isWarning ? .red : .orange)
+                                    }
+                                    if let d = eco.detail {
+                                        Text(d).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                    }
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    if eco.bytes > 0 {
+                                        Text(human(eco.bytes)).font(.callout.monospacedDigit())
+                                    }
+                                    Text("Fix >").font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    } else {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(eco.name).font(.callout.weight(.medium))
+                                Text(eco.status).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text("Optimized").font(.caption2.bold()).foregroundStyle(.green)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        }
+                    }
+                }
+
+                if wt.worktreeCount > 0 {
+                    Divider()
+                    Button { openWorktrees() } label: {
+                        HStack {
+                            Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
+                            Text("\(wt.worktreeCount) git \(wt.worktreeCount == 1 ? "worktree" : "worktrees")")
+                                .font(.callout.weight(.medium))
+                            if wt.safeWorktreeCount > 0 {
+                                Text("(\(wt.safeWorktreeCount) safe to remove)").font(.caption).foregroundStyle(.green)
+                            }
+                            Spacer()
+                            Text(human(wt.worktreeBytes)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            Text(">").font(.caption).foregroundStyle(.tertiary)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                } else if r.areas == nil {
+                    Text("Run a Full scan to measure per-worktree disk usage.")
+                        .font(.caption).foregroundStyle(.tertiary)
+                }
+            }
         }
     }
 

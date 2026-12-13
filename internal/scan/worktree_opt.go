@@ -120,6 +120,14 @@ func (e *Env) nodeWorktreeOpt(worktrees []string, cands []candidate) *model.Find
 	pnpmNeedsOpt := havePnpm && pnpmGVS != "true"
 	unsharedCopies := len(nmPaths) >= 2 && physical >= 200<<20 && cloned*2 < apparent
 	if !unsharedCopies && !(pnpmNeedsOpt && (len(nmPaths) >= 1 || (havePnpm && fsx.Exists(filepath.Join(e.Home, "Library/pnpm/store"))))) {
+		switch {
+		case havePnpm && pnpmGVS == "true" && haveCow:
+			e.fact("node worktree cache", "pnpm global store + git cow-worktree", "Worktrees share node_modules via APFS copy-on-write and pnpm's global virtual store.")
+		case havePnpm && pnpmGVS == "true":
+			e.fact("node worktree cache", "pnpm global virtual store", "Fresh pnpm installs share one global virtual store across worktrees.")
+		case haveCow && (len(nmPaths) > 0 || len(worktrees) > 0):
+			e.fact("node worktree cache", "git cow-worktree enabled", "APFS copy-on-write worktrees share node_modules disk blocks.")
+		}
 		return nil
 	}
 

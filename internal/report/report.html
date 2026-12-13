@@ -149,6 +149,11 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
   <div class="card cats"><h2>Reclaimable by category</h2><div id="cats"></div></div>
 </div>
 
+<div class="grid two" id="optrow" style="display:none">
+  <div class="card"><h2>Spotlight Search Privacy</h2><div class="sub" style="margin:-8px 0 10px">High-churn AI, cache and workspace folders excluded from Spotlight indexing.</div><div id="spotcard"></div></div>
+  <div class="card"><h2>Worktrees &amp; build caches</h2><div class="sub" style="margin:-8px 0 10px">Shared dependency stores, APFS copy-on-write clones and compiler caches.</div><div id="wtcard"></div></div>
+</div>
+
 <div class="card">
   <h2>Recommendations</h2>
   <div class="sticky"><div class="toolbar" id="chips"></div>
@@ -344,6 +349,53 @@ function inv(){
 inv();
 
 chips();list();plan();['#q','#cat','#sort'].forEach(s=>$(s).addEventListener('input',list));
+
+// Spotlight & Worktree overview cards.
+(function(){
+  const fm={};(R.facts||[]).forEach(f=>{fm[f.key]=f});
+  const byRule=r=>(R.findings||[]).find(f=>f.rule===r);
+  const spotUnex=byRule('spotlight-unexcluded'),spotStale=byRule('spotlight-stale-exclusions');
+  const hasSpot=Boolean(fm['spotlight indexing']||fm['spotlight exclusions']||spotUnex||spotStale);
+  const eco=[
+    {name:'Node / pnpm',f:byRule('worktree-opt-node'),fact:fm['node worktree cache']},
+    {name:'Rust / Cargo',f:byRule('worktree-opt-rust'),fact:fm['rust worktree cache']},
+    {name:'Go',f:byRule('worktree-opt-go'),fact:fm['go worktree cache']}
+  ].filter(e=>e.f||e.fact);
+  const wts=(R.findings||[]).filter(f=>f.rule==='git-worktree');
+  const hasWt=eco.length>0||wts.length>0;
+  if(!hasSpot&&!hasWt)return;
+  $('#optrow').style.display='';
+  const jumpTo=q=>{$('#q').value=q;$('#cat').value='';lvl='all';chips();list();$('#list').scrollIntoView({behavior:'smooth',block:'start'})};
+  let sh='';
+  if(!hasSpot){sh='<div class="sub">Run a new scan to inspect Spotlight Search Privacy.</div>'}
+  else{
+    const idx=fm['spotlight indexing']?fm['spotlight indexing'].value:'unknown';
+    const ex=fm['spotlight exclusions']?fm['spotlight exclusions'].value:'';
+    const badge=idx==='disabled'?'<span class="badge b-safe">Disabled</span>':(spotUnex||spotStale?'<span class="badge b-review">Needs attention</span>':'<span class="badge b-safe">Optimized</span>');
+    sh+=`<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><span>Indexing: <b>${esc(idx)}</b>${ex?` · ${esc(ex)} excluded`:''}</span>${badge}</div>`;
+    if(spotUnex)sh+=`<div class="w"><a href="#list" class="optjump" data-q="${esc(spotUnex.title)}">${esc(spotUnex.title)}</a><b>${H(spotUnex.bytes)}</b><small>${esc((spotUnex.reasons||[])[0]||'')}</small></div>`;
+    if(spotStale)sh+=`<div class="w"><a href="#list" class="optjump" data-q="${esc(spotStale.title)}">${esc(spotStale.title)}</a><b>${esc(spotStale.safety)}</b><small>${esc((spotStale.reasons||[])[0]||'')}</small></div>`;
+    if(!spotUnex&&!spotStale&&idx!=='disabled')sh+=`<div class="sub">All detected AI, package cache and workspace roots are excluded from Spotlight.${fm['spotlight exclusions']&&fm['spotlight exclusions'].note?' '+esc(fm['spotlight exclusions'].note):''}</div>`;
+  }
+  $('#spotcard').innerHTML=sh;
+  let wh='';
+  if(!hasWt){wh='<div class="sub">No Node, Rust, Go or git worktree setup detected in this scan.</div>'}
+  else{
+    wh+=eco.map(e=>e.f
+      ?`<div class="w"><a href="#list" class="optjump" data-q="${esc(e.f.title)}">${esc(e.name)} · ${esc(e.f.title)}</a><b>${e.f.bytes?H(e.f.bytes):'Review'}</b><small>${esc((e.f.reasons||[])[0]||'')}</small></div>`
+      :`<div class="w"><span>${esc(e.name)} · <span class="badge b-safe">Optimized</span></span><b>${esc(e.fact.value)}</b><small>${esc(e.fact.note||'')}</small></div>`
+    ).join('');
+    if(wts.length){
+      const tot=wts.reduce((s,f)=>s+f.bytes,0);
+      const safeN=wts.filter(f=>f.safety==='safe').length;
+      wh+=`<div class="w"><a href="#list" class="optjump" data-q="Git worktree">${wts.length} git worktrees${safeN?` (${safeN} safe to remove)`:''}</a><b>${H(tot)}</b></div>`;
+    }else if(!(R.areas||[]).length){
+      wh+='<div class="sub" style="margin-top:6px">Run a Full scan to measure per-worktree sizes.</div>';
+    }
+  }
+  $('#wtcard').innerHTML=wh;
+  document.querySelectorAll('.optjump').forEach(a=>a.onclick=ev=>{ev.preventDefault();jumpTo(a.dataset.q)});
+})();
 
 $('#facts').innerHTML=(R.facts||[]).map(f=>`<tr><td>${esc(f.key)}</td><td><b>${esc(f.value)}</b>${f.note?`<div class="sub">${esc(f.note)}</div>`:''}</td></tr>`).join('')+(R.unexplained?`<tr><td>not explained</td><td><b>${H(R.unexplained)}</b><div class="sub">Space the scan could not attribute. Usually root-only folders, other users or snapshots.</div></td></tr>`:'');
 $('#foot').innerHTML=(R.warnings||[]).map(w=>'⚠ '+esc(w)).join('<br>');
