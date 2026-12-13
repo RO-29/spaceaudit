@@ -59,6 +59,8 @@ func TestProbeRefusesWrites(t *testing.T) {
 		{"git", "-C", "/tmp", "checkout", "."}, {"tmutil", "deletelocalsnapshots", "/"}, {"xcrun", "simctl", "delete", "unavailable"},
 		{"npm", "cache", "clean", "--force"}, {"go", "clean", "-cache"}, {"open", "/Applications/Calculator.app"}, {"sh", "-c", "ls"},
 		{"git", "status"}, {"lsof", "-p", "1"},
+		{"mdutil", "-i", "off", "/"}, {"mdutil", "-E", "/"}, {"pnpm", "config", "set", "store-dir", "/tmp"},
+		{"osascript", "-e", "do shell script \"rm -rf /\""},
 	}
 	for _, c := range refused {
 		if probe.Allowed(c[0], c[1:]) {
@@ -68,7 +70,7 @@ func TestProbeRefusesWrites(t *testing.T) {
 			t.Errorf("probe ran %v", c)
 		}
 	}
-	for _, c := range [][]string{{"docker", "system", "df"}, {"brew", "cleanup", "-n"}, {"git", "-C", "/tmp", "status", "--porcelain"}, {"open", "-R", "/tmp"}} {
+	for _, c := range [][]string{{"docker", "system", "df"}, {"brew", "cleanup", "-n"}, {"git", "-C", "/tmp", "status", "--porcelain"}, {"open", "-R", "/tmp"}, {"mdutil", "-s", "/"}, {"pnpm", "config", "get", "enable-global-virtual-store"}} {
 		if !probe.Allowed(c[0], c[1:]) {
 			t.Errorf("probe refuses read-only %v", c)
 		}

@@ -326,14 +326,20 @@ func computeTotals(_ findings: [Finding]) -> Totals {
         let lb = b.paths.map(\.count).min() ?? Int.max
         return la < lb
     }
-    var seen: [String] = []
+    var seenReclaim: [String] = [], seenKeep: [String] = []
     var safe: Int64 = 0, review: Int64 = 0, risky: Int64 = 0, keep: Int64 = 0
     for f in sorted {
+        let isKeep = f.safety == "keep"
+        let bucket = isKeep ? seenKeep : seenReclaim
         let nested = !f.paths.isEmpty && f.paths.allSatisfy { p in
-            seen.contains { p == $0 || p.hasPrefix($0 + "/") }
+            bucket.contains { p == $0 || p.hasPrefix($0 + "/") }
         }
         if nested { continue }
-        seen.append(contentsOf: f.paths)
+        if isKeep {
+            seenKeep.append(contentsOf: f.paths)
+        } else {
+            seenReclaim.append(contentsOf: f.paths)
+        }
         switch f.safety {
         case "safe": safe += f.bytes
         case "review": review += f.bytes

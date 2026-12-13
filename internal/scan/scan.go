@@ -112,13 +112,18 @@ func Run(o Options) model.Report {
 	findings = append(findings, e.downloads()...)
 
 	var cands []candidate
-	if !o.Quick {
+	if o.Quick {
+		findings = append(findings, e.spotlightAudit(nil, nil)...)
+		findings = append(findings, e.worktreeOptFindings(nil, nil)...)
+	} else {
 		step(6, "")
 		w := e.walkHomeClaimed(allClaimed)
 		cands = w.cands
 		step(7, strconv.Itoa(len(w.cands))+" build folders, "+strconv.Itoa(len(w.worktrees))+" worktrees")
 		findings = append(findings, e.projectFindings(w.cands)...)
 		findings = append(findings, e.worktreeFindings(w.worktrees)...)
+		findings = append(findings, e.spotlightAudit(w.worktrees, w.cands)...)
+		findings = append(findings, e.worktreeOptFindings(w.worktrees, w.cands)...)
 		step(8, strconv.Itoa(len(w.dups))+" large files")
 		findings = append(findings, e.duplicates(w.dups)...)
 		var covered []string
@@ -256,11 +261,15 @@ func totals(in []model.Finding) model.Totals {
 	}
 	sort.SliceStable(fs, func(i, j int) bool { return depth(fs[i]) < depth(fs[j]) })
 	var t model.Totals
-	var counted []string
+	var countedReclaim, countedKeep []string
 	for _, f := range fs {
+		bucket := &countedReclaim
+		if f.Safety == model.Keep {
+			bucket = &countedKeep
+		}
 		inside := false
 		for _, p := range f.Paths {
-			for _, c := range counted {
+			for _, c := range *bucket {
 				if fsx.Under(p, c) {
 					inside = true
 				}
@@ -269,7 +278,7 @@ func totals(in []model.Finding) model.Totals {
 		if inside {
 			continue
 		}
-		counted = append(counted, f.Paths...)
+		*bucket = append(*bucket, f.Paths...)
 		switch f.Safety {
 		case model.Safe:
 			t.Safe += f.Bytes

@@ -21,6 +21,8 @@ var allowed = map[string][][]string{
 	"brew":         {{"cleanup", "-n"}, {"--cache"}, {"--prefix"}, {"autoremove", "--dry-run"}},
 	"tmutil":       {{"listlocalsnapshots"}},
 	"mdls":         {{"-raw", "-name"}},
+	"mdutil":       {{"-s"}},
+	"mdfind":       {{"-onlyin"}},
 	"xcode-select": {{"-p"}},
 	"xcrun":        {{"simctl", "list"}, {"simctl", "runtime", "list"}},
 	"diskutil":     {{"info"}},
@@ -28,7 +30,7 @@ var allowed = map[string][][]string{
 	"go":           {{"env"}},
 	"npm":          {{"config", "get", "cache"}},
 	"yarn":         {{"cache", "dir"}},
-	"pnpm":         {{"store", "path"}},
+	"pnpm":         {{"store", "path"}, {"config", "get"}},
 	"sw_vers":      {{"-productVersion"}},
 	"node":         {{"--version"}},
 	"plutil":       {{"-extract", "CFBundleIdentifier", "raw", "-o", "-"}},
@@ -165,4 +167,41 @@ func Stream(timeout time.Duration, onLine func(string), name string, args ...str
 		return fmt.Errorf("probe: %s: %v: %s", name, waitErr, strings.TrimSpace(errb.String()))
 	}
 	return sc.Err()
+}
+
+const spotlightExclusionsJXA = `ObjC.import("CoreServices");ObjC.bindFunction("_MDCopyExclusionList",["id",[]]);var l=$._MDCopyExclusionList();console.log(l?ObjC.unwrap(l).map(function(x){return ObjC.unwrap(x)}).join("\n"):"");`
+
+// SpotlightExclusions reads macOS Search Privacy exclusions read-only via Metadata.framework.
+func SpotlightExclusions(timeout time.Duration) ([]string, error) {
+	bin, ok := Look("osascript")
+	if !ok {
+		return nil, errors.New("probe: osascript is not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-l", "JavaScript", "-e", spotlightExclusionsJXA)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("probe: osascript timed out after %s", timeout)
+		}
+		return nil, fmt.Errorf("probe: osascript: %v: %s", err, strings.TrimSpace(errb.String()))
+	}
+	// JXA console.log writes to stderr on macOS; merge both streams cleanly.
+	raw := out.String()
+	if strings.TrimSpace(raw) == "" {
+		raw = errb.String()
+	}
+	var res []string
+	seen := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "/") && !seen[line] {
+			seen[line] = true
+			res = append(res, line)
+		}
+	}
+	return res, nil
 }
