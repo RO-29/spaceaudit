@@ -115,6 +115,19 @@ footer{margin-top:28px;font-size:12.5px;color:var(--ink3);padding-bottom:70px}
 .wins .w:last-child{border:0}
 .wins .w small{grid-column:1/3;color:var(--ink3)}
 .gap li{margin:4px 0;color:var(--ink2)}
+.fleet{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-top:10px}
+.mac{border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--panel)}
+.mac-hd{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px}
+.mac-nm{font-weight:650;font-size:15px}
+.mac-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:10px}
+.mstat{background:var(--panel2);border-radius:8px;padding:8px 10px;font-size:12.5px}
+.mstat b{display:block;font-size:14px;margin-top:1px;font-variant-numeric:tabular-nums}
+.mstat small{color:var(--ink3);font-size:11.5px}
+.halert{border-top:1px solid var(--line);padding:8px 0 2px;font-size:13px}
+.halert summary{cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none}
+.halert summary::-webkit-details-marker{display:none}
+.halert .hm{margin-left:auto;font-size:12px;color:var(--ink3);font-variant-numeric:tabular-nums;white-space:nowrap}
+.halert .hb{margin:6px 0 4px 0;color:var(--ink2);font-size:12.5px;display:grid;gap:6px}
 kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 4px;color:var(--ink3)}
 @media print{.plan,.toolbar,#theme,#expand,.pick,.cp{display:none!important}details.f{break-inside:avoid}body{background:#fff}.card{box-shadow:none}}
 .empty{padding:30px;text-align:center;color:var(--ink3)}
@@ -137,6 +150,11 @@ kbd{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-b
 
 <div class="card"><h2>Disk</h2><div class="bar" id="diskbar"></div><div class="legend" id="disklegend"></div></div>
 <div class="grid kpis" id="kpis"></div>
+
+<div class="card" id="healthcard" style="display:none;margin-bottom:14px">
+  <h2>System health &amp; connected Macs <span class="sub" id="healthsub"></span></h2>
+  <div class="fleet" id="fleetgrid"></div>
+</div>
 
 <div class="grid two">
   <div class="card wins"><h2>Quick wins</h2><div class="sub" style="margin:-8px 0 8px">The largest safe items that no program uses now.</div><div id="wins"></div>
@@ -349,6 +367,52 @@ function inv(){
 inv();
 
 chips();list();plan();['#q','#cat','#sort'].forEach(s=>$(s).addEventListener('input',list));
+
+// System health & connected Macs (local + Tailscale / SSH peers).
+(function(){
+  const machines=[];
+  if(R.health)machines.push(R.health);
+  if(Array.isArray(R.fleet))R.fleet.forEach(m=>machines.push(m));
+  if(!machines.length)return;
+  $('#healthcard').style.display='';
+  const crit=machines.reduce((s,m)=>s+(m.criticalCount||0),0);
+  const warn=machines.reduce((s,m)=>s+(m.warnCount||0),0);
+  $('#healthsub').textContent=`${machines.length} Mac${machines.length===1?'':'s'} · ${crit} critical · ${warn} warning`;
+  const stBadge=st=>{
+    if(st==='critical')return'<span class="badge b-risky">Critical</span>';
+    if(st==='warn'||st==='unreachable')return`<span class="badge b-review">${esc(st)}</span>`;
+    if(st==='ok')return'<span class="badge b-safe">Healthy</span>';
+    return`<span class="badge b-keep">${esc(st||'info')}</span>`;
+  };
+  const sevBadge=sv=>sv==='critical'?'<span class="badge b-risky">Critical</span>':sv==='warn'?'<span class="badge b-review">Warn</span>':'<span class="badge b-keep">Info</span>';
+  $('#fleetgrid').innerHTML=machines.map(m=>{
+    const d=m.disk||{},mem=m.memory||{},rt=m.runtime||{},b=m.battery;
+    const subParts=[m.source?m.source.toUpperCase():'',m.address||'',m.model||'',m.macos?'macOS '+m.macos:''].filter(Boolean);
+    let stats='';
+    if(m.reachable){
+      const ssdMain=d.containerTotalBytes?`${H(d.containerFreeBytes)} (${d.containerFreePct}%) free`:'n/a';
+      const ssdSub=[d.smartStatus?`SMART ${d.smartStatus}`:'',d.percentageUsed>=0?`${d.percentageUsed}% wear`:'',d.totalWrittenTB?`${d.totalWrittenTB} TBW`:'',d.writeGBPerDay?`${Math.round(d.writeGBPerDay)} GB/d writes`:'',d.prebootBytes>=1073741824?`Preboot ${H(d.prebootBytes)}`:''].filter(Boolean).join(' · ');
+      const memMain=mem.totalBytes?`${H(mem.swapUsedBytes)} swap`:'n/a';
+      const memSub=[mem.totalBytes?`${H(mem.totalBytes)} RAM`:'',mem.freePct>=0?`${mem.freePct}% free`:'',mem.swapoutsGBPerDay?`${Math.round(mem.swapoutsGBPerDay)} GB/d swapouts`:'',mem.load15?`load ${mem.load15}`:''].filter(Boolean).join(' · ');
+      const batMain=(b&&b.installed)?`${b.maxCapacityPct}% (${b.cycleCount} cyc)`:'Desktop (no battery)';
+      const batSub=(b&&b.installed)?[b.condition||'',b.tempC?`${b.tempC} C`:'',b.highSocPct?`${b.highSocPct}% @ 95-100%`:'',b.limiterEnabled?`${b.limiterTool} ${b.limiterUpperPct||80}%`:'no charge limit',b.systemPowerInW?`${b.systemPowerInW} W`:''].filter(Boolean).join(' · '):'AC powered';
+      const sim=rt.simulators||{};
+      const rtMain=`Up ${(rt.uptimeDays||0).toFixed(1)}d`;
+      const rtSub=[sim.bootedCount?`${sim.bootedCount} booted sim (${H(sim.totalRss||0)})`:'0 booted sims',(rt.orphanProcs||[]).length?`${rt.orphanProcs.length} runaway proc`:'0 runaway procs'].join(' · ');
+      stats=`<div class="mac-grid">
+        <div class="mstat"><small>SSD &amp; SMART</small><b>${esc(ssdMain)}</b><small>${esc(ssdSub)}</small></div>
+        <div class="mstat"><small>Memory &amp; Swap</small><b>${esc(memMain)}</b><small>${esc(memSub)}</small></div>
+        <div class="mstat"><small>Battery</small><b>${esc(batMain)}</b><small>${esc(batSub)}</small></div>
+        <div class="mstat"><small>Runtime</small><b>${esc(rtMain)}</b><small>${esc(rtSub)}</small></div>
+      </div>`;
+    }else if(m.error){
+      stats=`<div class="sub" style="margin-bottom:8px">${esc(m.error)}</div>`;
+    }
+    const alerts=(m.alerts||[]).map(a=>`<details class="halert"${a.severity==='critical'?' open':''}><summary>${sevBadge(a.severity)}<span>${esc(a.title)}</span>${a.metric?`<span class="hm">${esc(a.metric)}</span>`:''}</summary><div class="hb"><div>${esc(a.detail)}</div>${(a.verify||[]).map(v=>`<pre>${esc(v)}<button class="btn cp" type="button">Copy</button></pre>`).join('')}${(a.commands||[]).map(c=>`<pre>${esc(c)}<button class="btn cp" type="button">Copy</button></pre>`).join('')}</div></details>`).join('')||'<div class="sub">No health flags.</div>';
+    return `<div class="mac"><div class="mac-hd"><div><div class="mac-nm">${esc(m.name)}</div><div class="sub">${esc(subParts.join(' · '))}</div></div>${stBadge(m.status)}</div>${stats}${alerts}</div>`;
+  }).join('');
+  document.querySelectorAll('#fleetgrid .cp').forEach(b=>b.onclick=e=>{e.preventDefault();const t=[...b.parentNode.childNodes].filter(n=>n!==b).map(n=>n.textContent).join('');navigator.clipboard.writeText(t).then(()=>{b.textContent='Copied';setTimeout(()=>b.textContent='Copy',1200)})});
+})();
 
 // Spotlight & Worktree overview cards.
 (function(){

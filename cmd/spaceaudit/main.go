@@ -36,6 +36,7 @@ Usage:
   spaceaudit plan  [-o file]   plan for --level items: runs only verify lines, cleanup lines stay comments
   spaceaudit recheck [-i file] measure again only the items of the last scan (or of a saved .json/.html report)
   spaceaudit render -f FMT     render a saved report (-i, default last scan) as html, md, script or plan without rescanning
+  spaceaudit health            system health & connected Macs (battery, SMART/SSD, swap, simulators, Tailscale peers)
   spaceaudit inventory         where the space goes: browsers and profiles, AI tools, languages, Downloads
   spaceaudit rules             print the rule catalog as Markdown
   spaceaudit version
@@ -72,8 +73,11 @@ func main() {
 	fs.StringVar(&home, "home", home, "home folder to scan")
 	input := fs.String("i", "", "recheck/render: the report to read (default: the last scan)")
 	ids := fs.String("ids", "", "recheck: only these finding ids, comma separated")
-	asJSON := fs.Bool("json", false, "recheck: print JSON")
-	format := fs.String("f", "html", "render: output format (html, md, script, plan)")
+	asJSON := fs.Bool("json", false, "recheck/health: print JSON")
+	format := fs.String("f", "html", "render/health: output format (html, md, script, plan)")
+	remotes := fs.String("remote", "", "comma-separated extra SSH Mac targets (e.g. user@100.64.0.10)")
+	noTailscale := fs.Bool("no-tailscale", false, "do not auto-discover remote Macs via Tailscale")
+	noRemote := fs.Bool("no-remote", false, "skip probing remote Macs (local Mac only)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage); fs.PrintDefaults() }
 	_ = fs.Parse(args)
 
@@ -108,9 +112,22 @@ func main() {
 		return
 	}
 
+	var remoteList []string
+	for _, r := range strings.Split(*remotes, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			remoteList = append(remoteList, r)
+		}
+	}
+
 	tty := isatty.IsTerminal(os.Stderr.Fd())
 	o := scan.Options{Home: home, MinBytes: int64(*minMB) << 20, LargeBytes: int64(*largeGB * (1 << 30)),
-		ActiveFor: *active, StaleAfter: time.Duration(*stale) * 24 * time.Hour, Quick: *quick, NoDocker: *noDocker, Jobs: *jobs, LowPriority: *lowPrio, AskAccess: *askAccess}
+		ActiveFor: *active, StaleAfter: time.Duration(*stale) * 24 * time.Hour, Quick: *quick, NoDocker: *noDocker, Jobs: *jobs, LowPriority: *lowPrio, AskAccess: *askAccess,
+		Remotes: remoteList, NoTailscale: *noTailscale, NoRemote: *noRemote}
+
+	if cmd == "health" {
+		runHealth(o, *out, *asJSON, *format, *verbose)
+		return
+	}
 	scheduled := os.Getenv("SPACEAUDIT_EVERY") != ""
 	o.Progress = func(s string) {
 		switch {
@@ -306,6 +323,32 @@ func recheck(input, ids string, asJSON bool, jobs int) {
 		return
 	}
 	report.Recheck(os.Stdout, r, isatty.IsTerminal(os.Stdout.Fd()))
+}
+
+func runHealth(o scan.Options, outPath string, asJSON bool, format string, verbose bool) {
+	fleet := scan.CollectFleetHealth(o)
+	var w io.Writer = os.Stdout
+	if outPath != "" && outPath != "-" {
+		if err := safeTarget(outPath); err != nil {
+			fail(err)
+		}
+		f, err := os.Create(outPath)
+		if err != nil {
+			fail(err)
+		}
+		defer f.Close()
+		w = f
+	}
+	switch {
+	case asJSON || format == "json":
+		if err := report.HealthJSON(w, fleet); err != nil {
+			fail(err)
+		}
+	case format == "md":
+		report.HealthMarkdown(w, fleet)
+	default:
+		report.HealthText(w, fleet, verbose, w == os.Stdout && isatty.IsTerminal(os.Stdout.Fd()))
+	}
 }
 
 func fail(err error) {

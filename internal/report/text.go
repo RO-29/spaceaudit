@@ -47,6 +47,7 @@ func Text(w io.Writer, r model.Report, detail, ansi bool) {
 	t := r.Totals
 	fmt.Fprintf(w, "Can free: %s safe, %s after review, %s risky. Scan took %.0fs.\n\n",
 		c(model.Safe, fsx.Human(t.Safe)), c(model.Review, fsx.Human(t.Review)), c(model.Risky, fsx.Human(t.Risky)), r.DurationSec)
+	writeReportHealthSummaryText(w, r, ansi)
 	if wins := QuickWins(r, 5); len(wins) > 0 && !detail {
 		fmt.Fprintln(w, b("Quick wins")+" (largest safe items that no program uses now; spaceaudit plan writes them as a plan)")
 		for _, f := range wins {
@@ -260,6 +261,7 @@ func Markdown(w io.Writer, r model.Report) {
 	fmt.Fprintf(w, "| Safe | %s | Regenerated automatically. No user data. |\n", fsx.Human(t.Safe))
 	fmt.Fprintf(w, "| Review | %s | Regenerable, but has a cost or a blocker. |\n", fsx.Human(t.Review))
 	fmt.Fprintf(w, "| Risky | %s | Can hold your data or break a tool. |\n\n", fsx.Human(t.Risky))
+	writeReportHealthSummaryMarkdown(w, r)
 	for _, s := range []model.Safety{model.Safe, model.Review, model.Risky, model.Keep} {
 		var rows []model.Finding
 		for _, f := range r.Findings {

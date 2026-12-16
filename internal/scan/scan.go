@@ -68,6 +68,19 @@ func Run(o Options) model.Report {
 	rep := model.Report{Tool: "spaceaudit", Version: Version, GeneratedAt: start, Host: host, MacOS: strings.TrimSpace(mac), Home: o.Home}
 	rep.Volume = volume(o.Home)
 
+	var localHealth model.MachineHealth
+	var fleetHealth []model.MachineHealth
+	var healthWG sync.WaitGroup
+	healthWG.Add(2)
+	go func() {
+		defer healthWG.Done()
+		localHealth = collectLocalHealth(o.Home, rep.Volume)
+	}()
+	go func() {
+		defer healthWG.Done()
+		fleetHealth = collectRemoteHealth(o)
+	}()
+
 	var findings []model.Finding
 	cur := 0
 	var fb int64
@@ -201,6 +214,10 @@ func Run(o Options) model.Report {
 			e.fact("not opened (privacy)", strings.Join(limit(names, 6), ", "), "These need Full Disk Access. Their space is in the not-explained total.")
 		}
 	}
+	healthWG.Wait()
+	rep.Health = &localHealth
+	rep.Fleet = fleetHealth
+	e.addHealthFacts(localHealth, fleetHealth)
 	rep.Facts = e.Facts
 	rep.Warnings = append(e.Warn, "This tool only recommends. Check every path and command yourself before you run it.")
 	rep.DurationSec = time.Since(start).Seconds()

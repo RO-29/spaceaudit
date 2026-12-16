@@ -61,6 +61,8 @@ func TestProbeRefusesWrites(t *testing.T) {
 		{"git", "status"}, {"lsof", "-p", "1"},
 		{"mdutil", "-i", "off", "/"}, {"mdutil", "-E", "/"}, {"pnpm", "config", "set", "store-dir", "/tmp"},
 		{"osascript", "-e", "do shell script \"rm -rf /\""},
+		{"ssh", "100.64.0.10", "rm -rf /"}, {"sysctl", "-w", "kern.maxproc=100"}, {"sysctl", "-n", "kern.maxproc=100"},
+		{"vm_stat", "1"}, {"batt", "limit", "80"}, {"tailscale", "up"}, {"smartctl", "-t", "short", "/dev/disk0"},
 	}
 	for _, c := range refused {
 		if probe.Allowed(c[0], c[1:]) {
@@ -70,9 +72,32 @@ func TestProbeRefusesWrites(t *testing.T) {
 			t.Errorf("probe ran %v", c)
 		}
 	}
-	for _, c := range [][]string{{"docker", "system", "df"}, {"brew", "cleanup", "-n"}, {"git", "-C", "/tmp", "status", "--porcelain"}, {"open", "-R", "/tmp"}, {"mdutil", "-s", "/"}, {"pnpm", "config", "get", "enable-global-virtual-store"}} {
+	for _, c := range [][]string{{"docker", "system", "df"}, {"brew", "cleanup", "-n"}, {"git", "-C", "/tmp", "status", "--porcelain"}, {"open", "-R", "/tmp"}, {"mdutil", "-s", "/"}, {"pnpm", "config", "get", "enable-global-virtual-store"},
+		{"sysctl", "-n", "vm.swapusage"}, {"vm_stat"}, {"memory_pressure", "-Q"}, {"batt", "status", "--json"},
+		{"tailscale", "status", "--json"}, {"smartctl", "-a", "-j", "/dev/disk0"}} {
 		if !probe.Allowed(c[0], c[1:]) {
 			t.Errorf("probe refuses read-only %v", c)
+		}
+	}
+}
+
+
+func TestRemoteHealthRejectsUnsafeTargets(t *testing.T) {
+	bad := []string{
+		"", "-oProxyCommand=id", "--help", "host; rm -rf /", "user@host name",
+		"host$(id)", "@host", "user@", "a..b", "a@b@c",
+	}
+	for _, target := range bad {
+		if probe.ValidRemoteTarget(target) {
+			t.Errorf("ValidRemoteTarget accepted unsafe target %q", target)
+		}
+		if _, err := probe.RunRemoteHealth(1, target); err == nil {
+			t.Errorf("RunRemoteHealth accepted unsafe target %q", target)
+		}
+	}
+	for _, good := range []string{"100.64.0.10", "alice@100.64.0.10", "build-mac.tailnet.ts.net"} {
+		if !probe.ValidRemoteTarget(good) {
+			t.Errorf("ValidRemoteTarget rejected valid target %q", good)
 		}
 	}
 }

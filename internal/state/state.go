@@ -8,11 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/RO-29/spaceaudit/internal/model"
 )
+
+// RemoteConfig defines an optional user-configured remote Mac in remotes.json.
+type RemoteConfig struct {
+	Name   string `json:"name,omitempty"`
+	Target string `json:"target"`
+}
 
 // Dir is spaceaudit's own folder. Nothing outside it is ever written by this package.
 func Dir() string {
@@ -25,6 +32,40 @@ func LastPath() string { return filepath.Join(Dir(), "last-scan.json") }
 
 // HistoryPath holds one line per full scan.
 func HistoryPath() string { return filepath.Join(Dir(), "history.jsonl") }
+
+// RemotesPath holds optional user-configured remote Macs (JSON array of strings or {name,target}).
+func RemotesPath() string { return filepath.Join(Dir(), "remotes.json") }
+
+// LoadRemotes reads optional remote targets from RemotesPath without modifying disk.
+func LoadRemotes() []RemoteConfig {
+	b, err := os.ReadFile(RemotesPath())
+	if err != nil || len(b) == 0 {
+		return nil
+	}
+	var objs []RemoteConfig
+	if json.Unmarshal(b, &objs) == nil {
+		var out []RemoteConfig
+		for _, o := range objs {
+			if t := strings.TrimSpace(o.Target); t != "" {
+				out = append(out, RemoteConfig{Name: strings.TrimSpace(o.Name), Target: t})
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	var strs []string
+	if json.Unmarshal(b, &strs) == nil {
+		var out []RemoteConfig
+		for _, s := range strs {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, RemoteConfig{Target: t})
+			}
+		}
+		return out
+	}
+	return nil
+}
 
 // lock coordinates concurrent readers and writers in Dir without needing file rename or remove.
 func lock(exclusive bool) func() {

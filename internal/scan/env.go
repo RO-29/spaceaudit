@@ -30,6 +30,9 @@ type Options struct {
 	Progress    func(string)
 	Events      func(model.Event)
 	AskAccess   bool // let macOS show privacy prompts instead of skipping protected folders
+	Remotes     []string
+	NoTailscale bool
+	NoRemote    bool
 }
 
 type sizeEntry struct {

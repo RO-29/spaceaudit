@@ -128,6 +128,159 @@ struct Fact: Codable, Hashable, Identifiable, Sendable {
     let note: String?
 }
 
+struct HealthAlert: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let severity: String
+    let category: String
+    let title: String
+    let detail: String
+    let metric: String?
+    let verify: [String]?
+    let commands: [String]?
+}
+
+struct BatteryHealth: Codable, Equatable, Sendable {
+    let installed: Bool
+    let condition: String?
+    let maxCapacityPct: Int?
+    let currentPct: Int?
+    let cycleCount: Int?
+    let designCycles: Int?
+    let designCapacityMah: Int?
+    let nominalCapacityMah: Int?
+    let rawMaxCapacityMah: Int?
+    let qmaxMah: [Int]?
+    let cellVoltagesMv: [Int]?
+    let cellSpreadMv: Int?
+    let weightedRa: [Int]?
+    let tempC: Double?
+    let avgTempC: Double?
+    let maxTempC: Int?
+    let operatingHours: Int?
+    let highSocHours: Int?
+    let highSocPct: Double?
+    let highSocHotHours: Int?
+    let externalConnected: Bool?
+    let isCharging: Bool?
+    let fullyCharged: Bool?
+    let adapterWatts: Int?
+    let systemPowerInW: Double?
+    let vacVoltageLimitMv: Int?
+    let permanentFailure: Int?
+    let cellDisconnects: Int?
+    let limiterTool: String?
+    let limiterEnabled: Bool?
+    let limiterUpperPct: Int?
+    let limiterLowerPct: Int?
+}
+
+struct DiskHealth: Codable, Equatable, Sendable {
+    let model: String?
+    let smartStatus: String?
+    let smartDetailSource: String?
+    let percentageUsed: Int?
+    let availableSpare: Int?
+    let availableSpareThresh: Int?
+    let criticalWarning: Int?
+    let tempC: Int?
+    let powerOnHours: Int64?
+    let powerCycles: Int64?
+    let unsafeShutdowns: Int64?
+    let mediaErrors: Int64?
+    let totalWrittenTB: Double?
+    let totalReadTB: Double?
+    let ioErrorsRead: Int64?
+    let ioErrorsWrite: Int64?
+    let ioRetriesRead: Int64?
+    let ioRetriesWrite: Int64?
+    let bootWrittenBytes: Int64?
+    let bootReadBytes: Int64?
+    let writeGBPerDay: Double?
+    let readGBPerDay: Double?
+    let containerTotalBytes: Int64?
+    let containerUsedBytes: Int64?
+    let containerFreeBytes: Int64?
+    let containerFreePct: Double?
+    let prebootBytes: Int64?
+    let vmBytes: Int64?
+}
+
+struct MemoryHealth: Codable, Equatable, Sendable {
+    let totalBytes: Int64?
+    let freePct: Int?
+    let swapTotalBytes: Int64?
+    let swapUsedBytes: Int64?
+    let swapoutsBytes: Int64?
+    let swapoutsGBPerDay: Double?
+    let pageSize: Int64?
+    let load1: Double?
+    let load5: Double?
+    let load15: Double?
+    let cpuCount: Int?
+}
+
+struct ProcessSignal: Codable, Hashable, Sendable {
+    let pid: Int
+    let ppid: Int
+    let cpuPct: Double
+    let rss: Int64
+    let elapsed: String
+    let command: String
+}
+
+struct SimulatorSignal: Codable, Equatable, Sendable {
+    let bootedCount: Int?
+    let names: [String]?
+    let processCount: Int?
+    let totalCpuPct: Double?
+    let totalRss: Int64?
+    let ramSharePct: Double?
+}
+
+struct RuntimeHealth: Codable, Equatable, Sendable {
+    let uptimeDays: Double?
+    let acSleepMin: Int?
+    let battSleepMin: Int?
+    let simulators: SimulatorSignal?
+    let orphanProcs: [ProcessSignal]?
+    let topCpuProcs: [ProcessSignal]?
+    let topRssProcs: [ProcessSignal]?
+}
+
+struct MachineHealth: Codable, Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let host: String
+    let source: String
+    let address: String?
+    let tailscaleDns: String?
+    let tailscaleIp: String?
+    let model: String?
+    let macos: String?
+    let online: Bool
+    let reachable: Bool
+    let error: String?
+    let collectedAt: Date
+    let status: String
+    let criticalCount: Int
+    let warnCount: Int
+    let volume: Volume
+    let battery: BatteryHealth?
+    let disk: DiskHealth
+    let memory: MemoryHealth
+    let runtime: RuntimeHealth
+    let alerts: [HealthAlert]
+}
+
+struct FleetReport: Codable, Sendable {
+    let tool: String
+    let version: String
+    let generatedAt: Date
+    let durationSec: Double
+    let local: MachineHealth
+    let remotes: [MachineHealth]
+}
+
 struct Report: Codable, Sendable {
     let version: String
     let host: String
@@ -143,6 +296,8 @@ struct Report: Codable, Sendable {
     let facts: [Fact]?
     let warnings: [String]?
     let inventories: [Inventory]?
+    let health: MachineHealth?
+    let fleet: [MachineHealth]?
     let run: Int?
     let history: [HistoryPoint]?
 }
@@ -743,12 +898,14 @@ enum SafetyFilter: String, CaseIterable, Hashable {
 
 enum SidebarRoute: Hashable {
     case overview
+    case health
     case folders
     case findings(SafetyFilter)
     case inventory(String)
 
     init(cliArg: String) {
         if cliArg == "overview" { self = .overview }
+        else if cliArg == "health" || cliArg == "fleet" { self = .health }
         else if cliArg == "areas" || cliArg == "folders" { self = .folders }
         else if cliArg.hasPrefix("inv:") { self = .inventory(String(cliArg.dropFirst(4))) }
         else if let f = SafetyFilter(rawValue: cliArg) { self = .findings(f) }
@@ -773,6 +930,8 @@ final class Scanner: ObservableObject {
     @Published private(set) var targetedRecheck: TargetedRecheckState = .idle
     @Published var hasFullDiskAccess = Scanner.checkFullDiskAccess()
     @Published var recheckResult: RecheckReport?
+    @Published var fleetHealth: FleetReport?
+    @Published var refreshingHealth = false
     @Published var error: String?
 
     @Published var progress = ""
@@ -796,6 +955,7 @@ final class Scanner: ObservableObject {
     private var pendingIDs = Set<String>()
     private var lastSavedMtime: Date?
     private var observers: [NSObjectProtocol] = []
+    private var healthProcess: Process?
 
     let homePath = FileManager.default.homeDirectoryForCurrentUser.path
 
@@ -929,6 +1089,58 @@ final class Scanner: ObservableObject {
         }
     }
 
+    var allMachines: [MachineHealth] {
+        if let fh = fleetHealth {
+            if let rep = report, rep.health != nil, rep.generatedAt > fh.generatedAt {
+                return [rep.health!] + (rep.fleet ?? [])
+            }
+            return [fh.local] + fh.remotes
+        }
+        if let h = report?.health {
+            return [h] + (report?.fleet ?? [])
+        }
+        return []
+    }
+
+    var fleetCriticalCount: Int { allMachines.reduce(0) { $0 + $1.criticalCount } }
+    var fleetWarnCount: Int { allMachines.reduce(0) { $0 + $1.warnCount } }
+
+    func refreshHealth() {
+        guard !refreshingHealth else { return }
+        refreshingHealth = true
+        let exe = cli
+        let p = Process()
+        p.executableURL = exe
+        p.arguments = ["health", "--json"]
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        healthProcess = p
+        Scanner.log("health refresh start")
+        Task.detached(priority: .utility) {
+            do { try p.run() } catch {
+                await MainActor.run {
+                    self.healthProcess = nil
+                    self.refreshingHealth = false
+                }
+                return
+            }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601withFractions
+            let res = try? dec.decode(FleetReport.self, from: data)
+            await MainActor.run {
+                self.healthProcess = nil
+                self.refreshingHealth = false
+                if let res {
+                    self.fleetHealth = res
+                    Scanner.log("health refresh done: \(1 + res.remotes.count) mac(s)")
+                }
+            }
+        }
+    }
+
     func shutdown() {
         homeWatcher?.stop()
         homeWatcher = nil
@@ -936,6 +1148,8 @@ final class Scanner: ObservableObject {
         volumeTimer = nil
         refreshTimer?.invalidate()
         refreshTimer = nil
+        healthProcess?.terminate()
+        healthProcess = nil
         cancelTargetedRecheck(clearPending: true)
         cancel(reason: "app terminating")
     }
@@ -1060,6 +1274,9 @@ final class Scanner: ObservableObject {
             }
         }
         ensureHomeWatcher()
+        if allMachines.isEmpty {
+            refreshHealth()
+        }
     }
 
     func toggleLive() {
@@ -1861,6 +2078,23 @@ struct ContentView: View {
         )) {
             Section("Report") {
                 Label("Overview", systemImage: "chart.pie").tag(SidebarRoute.overview)
+                HStack {
+                    Label("Health & Macs", systemImage: "waveform.path.ecg")
+                    Spacer()
+                    let crit = scanner.fleetCriticalCount
+                    let warn = scanner.fleetWarnCount
+                    if crit > 0 {
+                        Text("\(crit)").font(.caption2.bold()).monospacedDigit()
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .foregroundStyle(.white).background(Color.red, in: Capsule())
+                    } else if warn > 0 {
+                        Text("\(warn)").font(.caption2.bold()).monospacedDigit()
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .foregroundStyle(.white).background(Color.orange, in: Capsule())
+                    } else if !scanner.allMachines.isEmpty {
+                        Text("\(scanner.allMachines.count)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }.tag(SidebarRoute.health)
                 if let areas = scanner.report?.areas, !areas.isEmpty {
                     Label("Folders", systemImage: "folder.fill").tag(SidebarRoute.folders)
                 }
@@ -1923,11 +2157,20 @@ struct ContentView: View {
                 unexplained: scanner.report?.unexplained ?? 0
             )
             .navigationSplitViewColumnWidth(min: 500, ideal: 660)
+        case .health:
+            HealthFleetView(
+                machines: scanner.allMachines,
+                refreshing: scanner.refreshingHealth,
+                onRefresh: { scanner.refreshHealth() }
+            )
+            .navigationSplitViewColumnWidth(min: 560, ideal: 740)
         case .overview:
             if let r = scanner.report {
                 OverviewView(
                     r: r,
                     index: scanner.index,
+                    machines: scanner.allMachines,
+                    refreshingHealth: scanner.refreshingHealth,
                     liveVolume: scanner.liveVolume,
                     sessionDelta: scanner.sessionDeltaBytes,
                     diskHistory: scanner.diskHistory,
@@ -1935,6 +2178,8 @@ struct ContentView: View {
                     cliURL: scanner.cli,
                     fdaBanner: fdaBannerState,
                     onRescan: { scanner.scan(quick: false, lowPriority: false) },
+                    onRefreshHealth: { scanner.refreshHealth() },
+                    onOpenHealth: { route = .health; selection = [] },
                     onDismissFDA: { dismissedFDAGrant = scanner.hasFullDiskAccess },
                     pick: { cat, filter in route = .findings(filter); category = cat; search = ""; selection = [] },
                     open: { f in route = .findings(.all); category = nil; search = ""; selection = [f.id] },
@@ -2097,6 +2342,13 @@ struct ContentView: View {
                 Image(systemName: "list.bullet.indent").font(.system(size: 44)).foregroundStyle(.secondary)
                 Text("Open an item to see its folders").font(.title3)
                 Text("Each part says what it holds and how safe it is to clear. The commands are in Recommendations.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }.padding()
+        } else if route == .health {
+            VStack(spacing: 10) {
+                Image(systemName: "waveform.path.ecg").font(.system(size: 44)).foregroundStyle(.secondary)
+                Text("System health & connected Macs").font(.title3)
+                Text("Monitors battery, NVMe SMART wear, SSD write rate, swap pressure, booted iOS Simulators and runaway processes across this Mac and online Tailscale macOS peers.").foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text("Add extra SSH hosts in ~/Library/Application Support/spaceaudit/remotes.json.").font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
             }.padding()
         } else if route == .folders {
             VStack(spacing: 10) {
@@ -2759,6 +3011,8 @@ struct HistoryChart: View {
 struct OverviewView: View {
     let r: Report
     let index: ReportIndex
+    let machines: [MachineHealth]
+    let refreshingHealth: Bool
     let liveVolume: LiveVolume?
     let sessionDelta: Int64
     let diskHistory: [HistoryPoint]
@@ -2766,6 +3020,8 @@ struct OverviewView: View {
     let cliURL: URL
     let fdaBanner: FDABannerState
     let onRescan: () -> Void
+    let onRefreshHealth: () -> Void
+    let onOpenHealth: () -> Void
     let onDismissFDA: () -> Void
     let pick: (String?, SafetyFilter) -> Void
     let open: (Finding) -> Void
@@ -2801,6 +3057,11 @@ struct OverviewView: View {
                                 }
                             }
                         }
+                    }
+                }
+                if !machines.isEmpty {
+                    card("System health & connected Macs", "Battery, NVMe SMART, SSD write rate, swap, simulators and Tailscale peers.") {
+                        fleetOverviewCard
                     }
                 }
                 card("Where the space can be freed", "Deduplicated findings by category, sized by bytes. Click a tile to list its items.") {
@@ -2910,6 +3171,70 @@ struct OverviewView: View {
             }.font(.caption)
             Text("Scanned \(r.generatedAt.formatted(.relative(presentation: .named))) · took \(clock(r.durationSec)) · \(r.findings.count) findings on \(r.host)")
                 .font(.caption).foregroundStyle(.tertiary)
+        }
+    }
+
+    var fleetOverviewCard: some View {
+        let crit = machines.reduce(0) { $0 + $1.criticalCount }
+        let warn = machines.reduce(0) { $0 + $1.warnCount }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("\(machines.count) \(machines.count == 1 ? "Mac" : "Macs") monitored")
+                    .font(.callout.weight(.medium))
+                if crit > 0 {
+                    Text("\(crit) critical").font(.caption.bold())
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .foregroundStyle(.red).background(Color.red.opacity(0.14), in: Capsule())
+                }
+                if warn > 0 {
+                    Text("\(warn) warning").font(.caption.bold())
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .foregroundStyle(.orange).background(Color.orange.opacity(0.14), in: Capsule())
+                }
+                if crit == 0 && warn == 0 {
+                    Text("All healthy").font(.caption.bold())
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .foregroundStyle(.green).background(Color.green.opacity(0.14), in: Capsule())
+                }
+                Spacer()
+                Button(refreshingHealth ? "Checking..." : "Refresh") { onRefreshHealth() }
+                    .controlSize(.mini).disabled(refreshingHealth)
+                Button("Open details") { onOpenHealth() }
+                    .controlSize(.mini)
+            }
+            ForEach(machines) { m in
+                Button { onOpenHealth() } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle().fill(healthStatusColor(m.status)).frame(width: 8, height: 8).padding(.top, 5)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(m.name).font(.callout.weight(.medium)).lineLimit(1)
+                                Text(m.source.uppercased()).font(.caption2.bold())
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .foregroundStyle(.secondary)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                if let ip = m.tailscaleIp, !ip.isEmpty {
+                                    Text(ip).font(.caption2.monospaced()).foregroundStyle(.tertiary)
+                                }
+                            }
+                            if m.reachable {
+                                Text(machineSummaryLine(m)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            } else {
+                                Text(m.error ?? m.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            if let topAlert = m.alerts.first(where: { $0.severity != "info" }) {
+                                Text("\(topAlert.severity.uppercased()): \(topAlert.title)\(topAlert.metric.map { " (\($0))" } ?? "")")
+                                    .font(.caption)
+                                    .foregroundStyle(topAlert.severity == "critical" ? .red : .orange)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Text(m.status.capitalized).font(.caption.bold())
+                            .foregroundStyle(healthStatusColor(m.status))
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
         }
     }
 
@@ -3122,6 +3447,247 @@ struct OverviewView: View {
         .padding(16).frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.07), lineWidth: 1))
+    }
+}
+
+// MARK: - System Health & Connected Macs
+
+func healthStatusColor(_ status: String) -> Color {
+    switch status {
+    case "critical": return .red
+    case "warn", "unreachable": return .orange
+    case "ok": return .green
+    default: return .secondary
+    }
+}
+
+func machineSummaryLine(_ m: MachineHealth) -> String {
+    var parts: [String] = []
+    if let tot = m.disk.containerTotalBytes, tot > 0 {
+        let freeB = m.disk.containerFreeBytes ?? 0
+        let pct = m.disk.containerFreePct ?? 0
+        parts.append("SSD \(human(freeB)) (\(String(format: "%.1f", pct))%) free")
+    }
+    if let w = m.disk.writeGBPerDay, w > 0 {
+        parts.append("\(Int(w.rounded())) GB/d writes")
+    }
+    if let sw = m.memory.swapUsedBytes, sw > 0 {
+        parts.append("swap \(human(sw))")
+    }
+    if let b = m.battery, b.installed {
+        parts.append("batt \(b.maxCapacityPct ?? 0)% (\(b.cycleCount ?? 0) cyc)")
+    }
+    if let sims = m.runtime.simulators?.bootedCount, sims > 0 {
+        parts.append("\(sims) booted sim")
+    }
+    return parts.joined(separator: " · ")
+}
+
+struct HealthFleetView: View {
+    let machines: [MachineHealth]
+    let refreshing: Bool
+    let onRefresh: () -> Void
+    @State private var copiedID: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("System health & connected Macs").font(.title2.bold())
+                        let crit = machines.reduce(0) { $0 + $1.criticalCount }
+                        let warn = machines.reduce(0) { $0 + $1.warnCount }
+                        Text("\(machines.count) \(machines.count == 1 ? "Mac" : "Macs") · \(crit) critical · \(warn) warning")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { onRefresh() } label: {
+                        HStack(spacing: 6) {
+                            if refreshing { ProgressView().controlSize(.small) }
+                            else { Image(systemName: "arrow.clockwise") }
+                            Text(refreshing ? "Checking Macs..." : "Refresh health")
+                        }
+                    }
+                    .disabled(refreshing)
+                }
+
+                if machines.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(refreshing ? "Probing local Mac and Tailscale macOS peers..." : "No health telemetry loaded yet.")
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
+                } else {
+                    ForEach(machines) { m in
+                        machineCard(m)
+                    }
+                }
+            }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    func machineCard(_ m: MachineHealth) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(m.name).font(.headline)
+                        Text(m.source.uppercased()).font(.caption2.bold())
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .foregroundStyle(.secondary)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                        if let addr = m.address, !addr.isEmpty {
+                            Text(addr).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
+                    }
+                    let meta = [m.model, m.macos.map { "macOS \($0)" }, m.tailscaleDns]
+                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                    if !meta.isEmpty {
+                        Text(meta).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Text(m.status.uppercased()).font(.caption.bold())
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .foregroundStyle(healthStatusColor(m.status))
+                    .background(healthStatusColor(m.status).opacity(0.14), in: Capsule())
+            }
+
+            if m.reachable {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    statTile("SSD & SMART", ssdPrimary(m), ssdDetail(m))
+                    statTile("Memory & Swap", memPrimary(m), memDetail(m))
+                    statTile("Battery", battPrimary(m), battDetail(m))
+                    statTile("Runtime", runtimePrimary(m), runtimeDetail(m))
+                }
+            } else if let err = m.error, !err.isEmpty {
+                Text(err).font(.caption).foregroundStyle(.secondary)
+            }
+
+            if m.alerts.isEmpty {
+                Label("No health flags on this Mac.", systemImage: "checkmark.circle.fill")
+                    .font(.callout).foregroundStyle(.green)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(m.alerts) { a in
+                        alertRow(a)
+                    }
+                }
+            }
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    func statTile(_ label: String, _ value: String, _ detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.callout.weight(.semibold)).monospacedDigit()
+            Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+        }
+        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    func alertRow(_ a: HealthAlert) -> some View {
+        let tint: Color = a.severity == "critical" ? .red : (a.severity == "warn" ? .orange : .blue)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(a.severity.uppercased()).font(.caption2.bold())
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .foregroundStyle(tint).background(tint.opacity(0.14), in: Capsule())
+                Text(a.title).font(.callout.weight(.medium))
+                Spacer()
+                if let met = a.metric, !met.isEmpty {
+                    Text(met).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            Text(a.detail).font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                if let v = a.verify?.first, !v.isEmpty {
+                    Button(copiedID == a.id + ":v" ? "Copied verify" : "Copy verify") {
+                        copyText(v, tag: a.id + ":v")
+                    }.controlSize(.mini)
+                }
+                if let cmd = a.commands?.first, !cmd.isEmpty {
+                    Button(copiedID == a.id + ":c" ? "Copied command" : "Copy action") {
+                        copyText(cmd, tag: a.id + ":c")
+                    }.controlSize(.mini)
+                }
+            }
+        }
+        .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.18), lineWidth: 1))
+    }
+
+    func copyText(_ text: String, tag: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copiedID = tag
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            if copiedID == tag { copiedID = nil }
+        }
+    }
+
+    func ssdPrimary(_ m: MachineHealth) -> String {
+        guard let tot = m.disk.containerTotalBytes, tot > 0 else { return "n/a" }
+        return "\(human(m.disk.containerFreeBytes ?? 0)) (\(String(format: "%.1f", m.disk.containerFreePct ?? 0))%) free"
+    }
+
+    func ssdDetail(_ m: MachineHealth) -> String {
+        var xs: [String] = []
+        if let st = m.disk.smartStatus, !st.isEmpty { xs.append("SMART \(st)") }
+        if let w = m.disk.percentageUsed, w >= 0 { xs.append("\(w)% wear") }
+        if let tb = m.disk.totalWrittenTB, tb > 0 { xs.append(String(format: "%.1f TBW", tb)) }
+        if let r = m.disk.writeGBPerDay, r > 0 { xs.append("\(Int(r.rounded())) GB/d writes") }
+        if let pb = m.disk.prebootBytes, pb >= 1_073_741_824 { xs.append("Preboot \(human(pb))") }
+        return xs.isEmpty ? "No SMART telemetry" : xs.joined(separator: " · ")
+    }
+
+    func memPrimary(_ m: MachineHealth) -> String {
+        guard let tot = m.memory.totalBytes, tot > 0 else { return "n/a" }
+        return "\(human(m.memory.swapUsedBytes ?? 0)) swap · \(m.memory.freePct ?? 0)% free"
+    }
+
+    func memDetail(_ m: MachineHealth) -> String {
+        var xs: [String] = []
+        if let tot = m.memory.totalBytes, tot > 0 { xs.append("\(human(tot)) RAM") }
+        if let so = m.memory.swapoutsGBPerDay, so > 0 { xs.append("\(Int(so.rounded())) GB/d swapouts") }
+        if let l15 = m.memory.load15, l15 > 0 { xs.append(String(format: "load %.1f", l15)) }
+        return xs.joined(separator: " · ")
+    }
+
+    func battPrimary(_ m: MachineHealth) -> String {
+        guard let b = m.battery, b.installed else { return "Desktop (AC)" }
+        return "\(b.maxCapacityPct ?? 0)% (\(b.condition ?? "OK")) · \(b.cycleCount ?? 0) cyc"
+    }
+
+    func battDetail(_ m: MachineHealth) -> String {
+        guard let b = m.battery, b.installed else { return "No internal battery" }
+        var xs: [String] = []
+        if let t = b.tempC, t > 0 { xs.append(String(format: "%.1f C", t)) }
+        if let hs = b.highSocPct, hs > 0 { xs.append(String(format: "%.1f%% @ 95-100%%", hs)) }
+        if b.limiterEnabled == true {
+            xs.append("\(b.limiterTool ?? "limit") \(b.limiterUpperPct ?? 80)%")
+        } else {
+            xs.append("no charge limit")
+        }
+        if let w = b.systemPowerInW, w > 0 { xs.append(String(format: "%.1f W", w)) }
+        return xs.joined(separator: " · ")
+    }
+
+    func runtimePrimary(_ m: MachineHealth) -> String {
+        String(format: "Up %.1f days", m.runtime.uptimeDays ?? 0)
+    }
+
+    func runtimeDetail(_ m: MachineHealth) -> String {
+        let sims = m.runtime.simulators?.bootedCount ?? 0
+        let simStr = sims > 0 ? "\(sims) booted sim (\(human(m.runtime.simulators?.totalRss ?? 0)))" : "0 booted sims"
+        let orphans = m.runtime.orphanProcs?.count ?? 0
+        return "\(simStr) · \(orphans) runaway proc"
     }
 }
 
